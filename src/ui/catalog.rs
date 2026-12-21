@@ -1,0 +1,733 @@
+use eframe::egui::{self, RichText};
+use egui_extras::{Column, TableBuilder};
+
+use crate::app::{ConfirmDelete, JigsToolsApp};
+use crate::models::{
+    format_cents, parse_dollars_to_cents, RequestKind, RequestPriority, ToolCategory, ToolInput,
+};
+use crate::ui;
+
+enum CatalogAction {
+    Edit(usize),
+    MoveToBench(usize),
+    Request(usize),
+    Delete(i64, String),
+}
+
+pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
+    let p = ui::palette(ui);
+
+    ui.horizontal(|ui| {
+        ui.heading(RichText::new("Tools & Jigs Catalog").color(p.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui::primary_button(ui, "+ Add Tool / Jig").clicked() {
+                app.open_new_tool_modal();
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    // Filter Bar (Model -> Work Standard cascading filter + Search + Category + Low Stock)
+    let mut filter_changed = false;
+    ui::card_frame(ui).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Search:").strong().color(p.text_primary));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.catalog_filter.search)
+                    .hint_text("Code, name, bin, WS...")
+                    .desired_width(200.0),
+            );
+            if resp.changed() {
+                filter_changed = true;
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Model:").strong().color(p.text_primary));
+            let selected_model_label = app
+                .catalog_filter
+                .model_id
+                .and_then(|id| app.models.iter().find(|m| m.id == id))
+                .map(|m| format!("{} - {}", m.code, m.name))
+                .unwrap_or_else(|| "All Models".to_string());
+
+            egui::ComboBox::from_id_salt("catalog_model_filter")
+                .selected_text(selected_model_label)
+                .width(195.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut app.catalog_filter.model_id, None, "All Models")
+                        .clicked()
+                    {
+                        filter_changed = true;
+                    }
+                    for m in &app.models {
+                        let label = format!("{} - {}", m.code, m.name);
+                        if ui
+                            .selectable_value(&mut app.catalog_filter.model_id, Some(m.id), label)
+                            .clicked()
+                        {
+                            // Clear selected WS if it does not belong to the newly chosen model
+                            if let Some(ws_id) = app.catalog_filter.work_standard_id {
+                                if !m.work_standard_ids.contains(&ws_id) {
+                                    app.catalog_filter.work_standard_id = None;
+                                }
+                            }
+                            filter_changed = true;
+                        }
+                    }
+                });
+
+            ui.label(RichText::new("Work Standard:").strong().color(p.text_primary));
+            let allowed_ws: Vec<_> = if let Some(mid) = app.catalog_filter.model_id {
+                let model_ws_ids = app
+                    .models
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.work_standard_ids.clone())
+                    .unwrap_or_default();
+                app.work_standards
+                    .iter()
+                    .filter(|ws| model_ws_ids.contains(&ws.id))
+                    .cloned()
+                    .collect()
+            } else {
+                app.work_standards.clone()
+            };
+
+            let selected_ws_label = app
+                .catalog_filter
+                .work_standard_id
+                .and_then(|id| app.work_standards.iter().find(|w| w.id == id))
+                .map(|w| format!("{} - {}", w.code, w.title))
+                .unwrap_or_else(|| "All Standards".to_string());
+
+            egui::ComboBox::from_id_salt("catalog_ws_filter")
+                .selected_text(selected_ws_label)
+                .width(215.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut app.catalog_filter.work_standard_id,
+                            None,
+                            "All Standards",
+                        )
+                        .clicked()
+                    {
+                        filter_changed = true;
+                    }
+                    for ws in &allowed_ws {
+                        let label = format!("{} - {}", ws.code, ws.title);
+                        if ui
+                            .selectable_value(
+                                &mut app.catalog_filter.work_standard_id,
+                                Some(ws.id),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            filter_changed = true;
+                        }
+                    }
+                });
+
+            ui.label(RichText::new("Category:").strong().color(p.text_primary));
+            let cat_label = app
+                .catalog_filter
+                .category
+                .as_deref()
+                .unwrap_or("All Categories");
+            egui::ComboBox::from_id_salt("catalog_cat_filter")
+                .selected_text(cat_label)
+                .width(135.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut app.catalog_filter.category, None, "All Categories")
+                        .clicked()
+                    {
+                        filter_changed = true;
+                    }
+                    for cat in ToolCategory::ALL {
+                        let s = cat.as_str().to_string();
+                        if ui
+                            .selectable_value(
+                                &mut app.catalog_filter.category,
+                                Some(s.clone()),
+                                cat.as_str(),
+                            )
+                            .clicked()
+                        {
+                            filter_changed = true;
+                        }
+                    }
+                });
+
+            if ui
+                .checkbox(&mut app.catalog_filter.low_stock_only, "Low Stock Only")
+                .changed()
+            {
+                filter_changed = true;
+            }
+
+            if ui::compact_button(ui, "Clear Filters").clicked() {
+                app.catalog_filter = Default::default();
+                filter_changed = true;
+            }
+        });
+    });
+
+    if filter_changed {
+        app.reload_all();
+    }
+
+    // Highlighted Work Standard Kit Summary Banner when filtering by a specific Work Standard
+    if let Some(ws_id) = app.catalog_filter.work_standard_id {
+        if let Some(ws) = app.work_standards.iter().find(|w| w.id == ws_id) {
+            ui.add_space(8.0);
+            let linked_models: Vec<String> = app
+                .models
+                .iter()
+                .filter(|m| ws.model_ids.contains(&m.id))
+                .map(|m| m.code.clone())
+                .collect();
+
+            let mut kit_unit_cost: i64 = 0;
+            let mut all_ready_in_total = true;
+            for t in &app.filtered_tools {
+                let req_qty = t.required_qty_for_ws(ws_id).unwrap_or(1);
+                kit_unit_cost += t.unit_cost_cents * req_qty;
+                if t.total_qty() < req_qty {
+                    all_ready_in_total = false;
+                }
+            }
+
+            ui::highlight_frame(p.accent, p.bg_selected).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui::code_badge(ui, &ws.code);
+                    ui.label(
+                        RichText::new(&ws.title)
+                            .size(15.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    if !linked_models.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Models: {}", linked_models.join(", ")))
+                                .color(p.accent_text)
+                                .strong(),
+                        );
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Tools Required: {}", app.filtered_tools.len()))
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Kit Cost: {}", format_cents(kit_unit_cost)))
+                            .strong()
+                            .color(p.success),
+                    );
+                    if all_ready_in_total {
+                        ui::alert_badge(ui, None);
+                    } else {
+                        let (bg, fg) = if p.dark_mode {
+                            (
+                                egui::Color32::from_rgb(127, 29, 29),
+                                egui::Color32::from_rgb(254, 226, 226),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(254, 226, 226),
+                                egui::Color32::from_rgb(153, 27, 27),
+                            )
+                        };
+                        ui::badge(ui, "Shortage in Kit", bg, fg);
+                    }
+                });
+            });
+        }
+    }
+
+    ui.add_space(8.0);
+
+    // Summary line
+    let filtered_total_val: i64 = app
+        .filtered_tools
+        .iter()
+        .map(|t| t.total_value_cents())
+        .sum();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Showing {} tool(s) • Filtered Total Inventory Value: {}",
+                app.filtered_tools.len(),
+                format_cents(filtered_total_val)
+            ))
+            .size(14.0)
+            .strong()
+            .color(p.text_secondary),
+        );
+    });
+    ui.add_space(4.0);
+
+    let mut action: Option<CatalogAction> = None;
+
+    ui::card_frame(ui).show(ui, |ui| {
+        if app.filtered_tools.is_empty() {
+            ui.set_min_height(140.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("No tools match your current filters.")
+                        .color(p.text_secondary),
+                );
+            });
+            return;
+        }
+
+        let avail_h = ui.available_height().max(260.0);
+        ui.push_id("catalog_main_table", |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(avail_h)
+                .column(Column::exact(54.0)) // Image
+                .column(Column::exact(118.0)) // Code
+                .column(Column::remainder().at_least(160.0)) // Name
+                .column(Column::exact(102.0)) // Category
+                .column(Column::exact(170.0)) // Work Standards
+                .column(Column::exact(120.0)) // Central + Bin
+                .column(Column::exact(64.0)) // Bench
+                .column(Column::exact(60.0)) // Total
+                .column(Column::exact(94.0)) // Unit Cost
+                .column(Column::exact(104.0)) // Total Cost
+                .column(Column::exact(120.0)) // Status
+                .column(Column::exact(240.0)) // Actions
+                .header(34.0, |mut header| {
+                    for h in [
+                        "Img",
+                        "Code",
+                        "Name",
+                        "Category",
+                        "Work Standards",
+                        "Central (Bin)",
+                        "Bench",
+                        "Total",
+                        "Unit Cost",
+                        "Total Value",
+                        "Stock Alert",
+                        "Actions",
+                    ] {
+                        header.col(|ui| {
+                            ui.label(ui::strong_text(h).color(p.text_primary));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(56.0, app.filtered_tools.len(), |mut row| {
+                        let idx = row.index();
+                        let tool = &app.filtered_tools[idx];
+
+                        let tool_id = tool.id;
+                        let img = tool.image_path.clone();
+                        let code = tool.code.clone();
+                        let name = tool.name.clone();
+                        let cat = tool.category.as_str().to_string();
+                        let ws_tags: Vec<String> = tool
+                            .work_standards
+                            .iter()
+                            .map(|l| format!("{} (x{})", l.work_standard_code, l.required_qty))
+                            .collect();
+                        let central_qty = tool.central_qty;
+                        let central_loc = tool.central_location.clone();
+                        let wb_qty = tool.workbench_qty;
+                        let total_qty = tool.total_qty();
+                        let unit_cost = format_cents(tool.unit_cost_cents);
+                        let total_val = format_cents(tool.total_value_cents());
+                        let alert = tool.alert_level();
+
+                        row.col(|ui| {
+                            app.images.show_thumbnail(ui, img.as_deref(), 46.0);
+                        });
+                        row.col(|ui| {
+                            ui.label(ui::strong_text(&code).color(p.text_primary));
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&name).color(p.text_primary));
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&cat).color(p.text_secondary));
+                        });
+                        row.col(|ui| {
+                            if ws_tags.is_empty() {
+                                ui.label(RichText::new("-").color(p.text_secondary));
+                            } else {
+                                ui.label(
+                                    RichText::new(ws_tags.join(", "))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(p.accent_text),
+                                );
+                            }
+                        });
+                        row.col(|ui| {
+                            let c_str = if central_loc.is_empty() {
+                                format!("{}", central_qty)
+                            } else {
+                                format!("{} ({})", central_qty, central_loc)
+                            };
+                            ui.label(RichText::new(c_str).color(p.text_primary));
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(wb_qty.to_string()).color(p.text_primary));
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                ui::strong_text(total_qty.to_string())
+                                    .color(p.text_primary),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&unit_cost).color(p.text_primary));
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                ui::strong_text(&total_val).color(p.text_primary),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui::alert_badge(ui, alert);
+                        });
+                        row.col(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui::compact_button(ui, "Edit").clicked() {
+                                    action = Some(CatalogAction::Edit(idx));
+                                }
+                                if ui::compact_button(ui, "Move").clicked() {
+                                    action = Some(CatalogAction::MoveToBench(idx));
+                                }
+                                if ui::compact_button(ui, "Req").clicked() {
+                                    action = Some(CatalogAction::Request(idx));
+                                }
+                                if ui::danger_compact_button(ui, "Del").clicked() {
+                                    action = Some(CatalogAction::Delete(
+                                        tool_id,
+                                        format!("{} ({})", code, name),
+                                    ));
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+    });
+
+    if let Some(act) = action {
+        match act {
+            CatalogAction::Edit(idx) => {
+                if let Some(t) = app.filtered_tools.get(idx).cloned() {
+                    app.open_edit_tool_modal(&t);
+                }
+            }
+            CatalogAction::MoveToBench(idx) => {
+                if let Some(t) = app.filtered_tools.get(idx).cloned() {
+                    app.jump_to_transfer_central_to_bench(&t);
+                }
+            }
+            CatalogAction::Request(idx) => {
+                if let Some(t) = app.filtered_tools.get(idx).cloned() {
+                    app.open_request_modal(
+                        RequestKind::InternalTransfer,
+                        Some(&t),
+                        None,
+                        Some(1),
+                        RequestPriority::Normal,
+                    );
+                }
+            }
+            CatalogAction::Delete(id, label) => {
+                app.confirm_delete = Some(ConfirmDelete::Tool { id, label });
+            }
+        }
+    }
+}
+
+pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
+    let Some(mut modal) = app.tool_modal.take() else {
+        return;
+    };
+
+    let title = if modal.receive_request_id.is_some() {
+        "Register New Tool & Receive into Central Storage"
+    } else if modal.editing_id.is_some() {
+        "Edit Tool / Jig"
+    } else {
+        "Add New Tool / Jig"
+    };
+
+    let mut keep_open = true;
+    let mut save_clicked = false;
+    let mut pick_image_clicked = false;
+
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(700.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let p = ui::palette(ui);
+            ui.horizontal(|ui| {
+                // Left column: Image preview + picker
+                ui.vertical(|ui| {
+                    app.images
+                        .show_thumbnail(ui, modal.image_path.as_deref(), 155.0);
+                    ui.add_space(6.0);
+                    if ui.button("Browse Image...").clicked() {
+                        pick_image_clicked = true;
+                    }
+                    if modal.image_path.is_some()
+                        && ui::compact_button(ui, "Remove Image").clicked()
+                    {
+                        modal.image_path = None;
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Right column: Fields
+                ui.vertical(|ui| {
+                    egui::Grid::new("tool_modal_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Tool Code *:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.code)
+                                    .hint_text("e.g. JIG-ALN-190")
+                                    .desired_width(250.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Tool Name *:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.name)
+                                    .hint_text("e.g. Optical Alignment Jig")
+                                    .desired_width(250.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Category:");
+                            egui::ComboBox::from_id_salt("tool_modal_cat")
+                                .selected_text(modal.category.as_str())
+                                .width(250.0)
+                                .show_ui(ui, |ui| {
+                                    for cat in ToolCategory::ALL {
+                                        ui.selectable_value(
+                                            &mut modal.category,
+                                            *cat,
+                                            cat.as_str(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Unit Cost ($):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.unit_cost_str)
+                                    .desired_width(130.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Central Storage Qty:");
+                            ui.add(
+                                egui::DragValue::new(&mut modal.central_qty).range(0..=1_000_000),
+                            );
+                            ui.end_row();
+
+                            ui.label("Central Bin / Shelf:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.central_location)
+                                    .hint_text("e.g. Rack A-01")
+                                    .desired_width(250.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Low-Stock Alert Qty:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut modal.min_central_qty)
+                                        .range(0..=100_000),
+                                );
+                                ui.label(
+                                    RichText::new("(alert when Central <= this)")
+                                        .size(13.0)
+                                        .color(p.text_secondary),
+                                );
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label("Description / Notes:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut modal.description)
+                            .desired_rows(2)
+                            .desired_width(390.0),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(
+                RichText::new("Linked Work Standards (Reference & Required Qty)")
+                    .strong()
+                    .color(p.text_primary),
+            );
+
+            if app.work_standards.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No Work Standards defined yet. Create them in 'Models & Standards'.",
+                    )
+                    .size(13.5)
+                    .color(p.text_secondary),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("tool_modal_ws_scroll")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for ws in &app.work_standards {
+                            let entry = modal.ws_assignments.entry(ws.id).or_insert((false, 1));
+                            let model_codes: Vec<String> = app
+                                .models
+                                .iter()
+                                .filter(|m| ws.model_ids.contains(&m.id))
+                                .map(|m| m.code.clone())
+                                .collect();
+                            let suffix = if model_codes.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", model_codes.join(", "))
+                            };
+
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut entry.0,
+                                    format!("{} - {}{}", ws.code, ws.title, suffix),
+                                );
+                                if entry.0 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut entry.1).range(1..=999),
+                                            );
+                                            ui.label("Req Qty:");
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let btn_label = if modal.receive_request_id.is_some() {
+                    "Create Tool & Receive into Central"
+                } else if modal.editing_id.is_some() {
+                    "Save Changes"
+                } else {
+                    "Create Tool"
+                };
+
+                if ui::primary_button(ui, btn_label).clicked() {
+                    save_clicked = true;
+                }
+
+                if ui.button("Cancel").clicked() {
+                    keep_open = false;
+                }
+            });
+        });
+
+    if pick_image_clicked {
+        match app.images.pick_and_import_image() {
+            Ok(Some(filename)) => {
+                modal.image_path = Some(filename);
+            }
+            Ok(None) => {}
+            Err(e) => app.notify_err(e),
+        }
+    }
+
+    if save_clicked {
+        let unit_cost_cents = match parse_dollars_to_cents(&modal.unit_cost_str) {
+            Ok(c) => c,
+            Err(e) => {
+                app.notify_err(e);
+                app.tool_modal = Some(modal);
+                return;
+            }
+        };
+
+        let links: Vec<(i64, i64)> = modal
+            .ws_assignments
+            .iter()
+            .filter_map(|(&ws_id, &(checked, qty))| {
+                if checked {
+                    Some((ws_id, qty.max(1)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let input = ToolInput {
+            id: modal.editing_id,
+            code: modal.code.clone(),
+            name: modal.name.clone(),
+            category: modal.category,
+            description: modal.description.clone(),
+            image_path: modal.image_path.clone(),
+            unit_cost_cents,
+            central_qty: modal.central_qty,
+            central_location: modal.central_location.clone(),
+            min_central_qty: modal.min_central_qty,
+            work_standard_links: links,
+        };
+
+        let res = if let Some(req_id) = modal.receive_request_id {
+            app.db
+                .receive_purchase_request_new_tool(req_id, &input, &modal.receive_notes)
+                .map(|_| {
+                    format!(
+                        "New tool '{}' registered and received into Central Storage.",
+                        input.code
+                    )
+                })
+        } else {
+            let verb = if modal.editing_id.is_some() {
+                "updated"
+            } else {
+                "created"
+            };
+            app.db
+                .save_tool(&input)
+                .map(|_| format!("Tool '{}' {}.", input.code, verb))
+        };
+
+        match res {
+            Ok(msg) => {
+                app.notify_ok(msg);
+                app.reload_all();
+            }
+            Err(e) => {
+                app.notify_err(e);
+                app.tool_modal = Some(modal);
+            }
+        }
+    } else if keep_open {
+        app.tool_modal = Some(modal);
+    }
+}

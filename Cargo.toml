@@ -1,0 +1,28 @@
+[package]
+name = "jigs-and-tools"
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/pintoan-olympus1/ToolManagementSys"
+
+[features]
+default = []
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+eframe = "0.31"
+egui = "0.31"
+egui_extras = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"] }
+rfd = "0.15"
+rusqlite = "0.31"
+semver = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
+url = "2.5"
+uuid = { version = "1.0", features = ["v4"] }
+webbrowser = "1.2"

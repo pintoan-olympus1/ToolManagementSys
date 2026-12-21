@@ -1,0 +1,10 @@
+/target/
+/app_data/
+/jigs-and-tools.exe
+/sqlite3.dll
+*.pdb
+*.dll.a
+*.old
+*.download
+/.cargo/config.toml
+/rust-toolchain.toml

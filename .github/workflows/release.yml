@@ -1,0 +1,115 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Test, Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust MSVC toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -vV
+          cargo -V
+
+      - name: Cache Cargo dependencies and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit tests
+        run: cargo test --locked --features bundled-sqlite
+
+      - name: Check if release should be published
+        id: check_version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml"
+          }
+          $pkgVersion = $Matches[1]
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tagName = "${{ github.ref_name }}"
+          } else {
+            $tagName = "v$pkgVersion"
+          }
+          Write-Host "Resolved version: $pkgVersion | Target tag: $tagName"
+          $ErrorActionPreference = "Continue"
+          gh release view $tagName *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            Write-Host "Release $tagName already exists. Skipping release creation."
+            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "Release $tagName does not exist yet. Will build and publish."
+            "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Build standalone release binary and package assets
+        if: steps.check_version.outputs.should_release == 'true'
+        run: |
+          $tag = "${{ steps.check_version.outputs.tag_name }}"
+          $zipName = "ToolManagementSys-$tag-windows-x64.zip"
+          cargo build --release --locked --features bundled-sqlite
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path "dist" | Out-Null
+          Copy-Item "target\release\jigs-and-tools.exe" -Destination "dist\jigs-and-tools.exe" -Force
+          Compress-Archive -Path "dist\jigs-and-tools.exe", "README.md" -DestinationPath "dist\$zipName" -Force
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist\jigs-and-tools.exe").Hash.ToLower()
+          $zipHash = (Get-FileHash -Algorithm SHA256 "dist\$zipName").Hash.ToLower()
+          @(
+            "$exeHash  jigs-and-tools.exe"
+            "$zipHash  $zipName"
+          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-ChildItem "dist" | Select-Object Name, Length
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        if: steps.check_version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.check_version.outputs.tag_name }}"
+          $zipName = "ToolManagementSys-$tag-windows-x64.zip"
+          gh release create $tag `
+            "dist\jigs-and-tools.exe" `
+            "dist\$zipName" `
+            "dist\SHA256SUMS.txt" `
+            --title "Jigs & Tools Management System $tag" `
+            --generate-notes `
+            --target "${{ github.sha }}"
