@@ -8,6 +8,7 @@ use crate::models::{
 use crate::ui;
 
 enum DashAction {
+    ViewImages(usize),
     RestockTool(usize),
     QuickReceiveTool(usize),
     FulfillInternal(i64),
@@ -19,12 +20,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
     let p = ui::palette(ui);
 
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("Dashboard & Low-Storage Alerts").color(p.text_primary));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Refresh").clicked() {
-                app.reload_all();
-            }
-        });
+        ui.heading(RichText::new("Dashboard").color(p.text_primary));
     });
     ui.add_space(8.0);
 
@@ -64,22 +60,17 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
         ui.add_space(10.0);
     }
 
-    // KPI Cards Row
+    // Consolidated 4-card KPI Row
     let kpis = [
         (
-            "Catalog Items",
+            "Catalog Tools",
             app.stats.total_tools.to_string(),
             p.text_primary,
         ),
         (
-            "Central Storage Qty",
-            app.stats.central_units.to_string(),
+            "Central / Bench Qty",
+            format!("{} / {}", app.stats.central_units, app.stats.workbench_units),
             p.accent_text,
-        ),
-        (
-            "Workbench Qty",
-            app.stats.workbench_units.to_string(),
-            p.teal_text,
         ),
         (
             "Total Inventory Value",
@@ -87,30 +78,23 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             p.success,
         ),
         (
-            "Low / Out-of-Stock",
+            "Alerts / Requests",
             format!(
-                "{} ({} out)",
+                "{} low • {} req",
                 app.stats.total_alert_count(),
-                app.stats.out_of_stock_count
+                app.stats.pending_requests_count
             ),
             if app.stats.total_alert_count() > 0 {
                 p.danger
+            } else if app.stats.pending_requests_count > 0 {
+                p.warning
             } else {
                 p.success
             },
         ),
-        (
-            "Active Requests",
-            app.stats.pending_requests_count.to_string(),
-            if app.stats.pending_requests_count > 0 {
-                p.warning
-            } else {
-                p.text_secondary
-            },
-        ),
     ];
 
-    ui.columns(6, |cols| {
+    ui.columns(4, |cols| {
         for (idx, (label, value, color)) in kpis.iter().enumerate() {
             ui::card_frame(&cols[idx]).show(&mut cols[idx], |ui| {
                 ui.set_width(ui.available_width());
@@ -157,6 +141,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui::compact_button(ui, "Open Full Catalog ->").clicked() {
                     app.catalog_filter.low_stock_only = true;
+                    app.viewing_settings = false;
                     app.active_tab = AppTab::Catalog;
                     app.reload_all();
                 }
@@ -208,7 +193,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             let idx = row.index();
                             let tool = &app.low_stock_tools[idx];
                             let alert = tool.alert_level();
-                            let img = tool.image_path.clone();
+                            let imgs = tool.image_paths.clone();
                             let code = tool.code.clone();
                             let name = tool.name.clone();
                             let loc = tool.central_location.clone();
@@ -218,7 +203,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             let cost = format_cents(tool.unit_cost_cents);
 
                             row.col(|ui| {
-                                app.images.show_thumbnail(ui, img.as_deref(), 40.0);
+                                if app.images.show_thumbnail_gallery(ui, &imgs, 40.0) {
+                                    action = Some(DashAction::ViewImages(idx));
+                                }
                             });
                             row.col(|ui| {
                                 ui.label(ui::strong_text(code).color(p.text_primary));
@@ -459,6 +446,11 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
 
     if let Some(act) = action {
         match act {
+            DashAction::ViewImages(idx) => {
+                if let Some(t) = app.low_stock_tools.get(idx).cloned() {
+                    app.open_image_gallery(&t, 0);
+                }
+            }
             DashAction::RestockTool(idx) => {
                 if let Some(tool) = app.low_stock_tools.get(idx).cloned() {
                     let suggested = (tool.min_central_qty * 2 - tool.central_qty).max(1);

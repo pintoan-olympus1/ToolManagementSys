@@ -45,7 +45,18 @@ fn main() -> Result<()> {
     let images_dir = app_data_dir.join("images");
 
     let db = Database::open(&db_path)?;
-    let images = ImageStore::new(images_dir)?;
+    let custom_images_dir = db
+        .get_setting("images_dir_path")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let images = if let Some(custom) = custom_images_dir {
+        ImageStore::new(PathBuf::from(custom))
+            .or_else(|_| ImageStore::new(images_dir))?
+    } else {
+        ImageStore::new(images_dir)?
+    };
 
     let window_title = format!("Jigs & Tools Management System v{}", updater::CURRENT_VERSION);
     let native_options = eframe::NativeOptions {

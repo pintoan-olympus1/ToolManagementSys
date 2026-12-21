@@ -171,6 +171,14 @@ impl Database {
                 sort_order INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS tool_images (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool_id    INTEGER NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+                image_path TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tools_code ON tools(code);
             CREATE INDEX IF NOT EXISTS idx_tools_central_qty ON tools(central_qty);
             CREATE INDEX IF NOT EXISTS idx_tws_ws ON tool_work_standards(work_standard_id);
@@ -179,7 +187,20 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_movements_tool ON stock_movements(tool_id);
             CREATE INDEX IF NOT EXISTS idx_movements_created ON stock_movements(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_requests_status ON tool_requests(status);
+            CREATE INDEX IF NOT EXISTS idx_tool_images_tool ON tool_images(tool_id, sort_order, id);
             ",
+        )?;
+        // Migrate legacy single tools.image_path values into tool_images
+        self.conn.execute(
+            "INSERT INTO tool_images (tool_id, image_path, sort_order, created_at)
+             SELECT t.id, t.image_path, 0, t.updated_at
+             FROM tools t
+             WHERE t.image_path IS NOT NULL
+               AND TRIM(t.image_path) != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM tool_images ti WHERE ti.tool_id = t.id
+               )",
+            [],
         )?;
         self.ensure_default_quick_reasons()?;
         Ok(())
@@ -543,6 +564,7 @@ impl Database {
                     category: ToolCategory::from_str(&category_str),
                     description: row.get(4)?,
                     image_path: row.get(5)?,
+                    image_paths: Vec::new(),
                     unit_cost_cents: row.get(6)?,
                     central_qty: row.get(7)?,
                     central_location: row.get(8)?,
@@ -584,6 +606,30 @@ impl Database {
             if let Some(links) = ws_map.remove(&tool.id) {
                 tool.work_standards = links;
             }
+        }
+
+        // Attach ordered tool images
+        let mut img_stmt = self.conn.prepare(
+            "SELECT tool_id, image_path
+             FROM tool_images
+             ORDER BY sort_order ASC, id ASC",
+        )?;
+        let img_rows = img_stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut img_map: HashMap<i64, Vec<String>> = HashMap::new();
+        for (tool_id, path) in img_rows {
+            img_map.entry(tool_id).or_default().push(path);
+        }
+        for tool in &mut tools {
+            if let Some(paths) = img_map.remove(&tool.id) {
+                tool.image_paths = paths;
+            } else if let Some(ref single) = tool.image_path {
+                if !single.trim().is_empty() {
+                    tool.image_paths = vec![single.clone()];
+                }
+            }
+            tool.image_path = tool.image_paths.first().cloned();
         }
 
         // Load model -> work_standard mapping if model filter is active
@@ -667,6 +713,18 @@ impl Database {
 
         let tx = self.conn.unchecked_transaction()?;
         let now = now_timestamp();
+        let effective_images: Vec<String> = if !input.image_paths.is_empty() {
+            input.image_paths.clone()
+        } else if let Some(ref single) = input.image_path {
+            if !single.trim().is_empty() {
+                vec![single.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let primary_img: Option<String> = effective_images.first().cloned();
 
         let tool_id = if let Some(existing_id) = input.id {
             let old_central_qty: i64 = tx
@@ -688,7 +746,7 @@ impl Database {
                     name,
                     input.category.as_str(),
                     input.description.trim(),
-                    input.image_path,
+                    primary_img,
                     input.unit_cost_cents,
                     input.central_qty,
                     input.central_location.trim(),
@@ -729,7 +787,7 @@ impl Database {
                     name,
                     input.category.as_str(),
                     input.description.trim(),
-                    input.image_path,
+                    primary_img,
                     input.unit_cost_cents,
                     input.central_qty,
                     input.central_location.trim(),
@@ -759,6 +817,20 @@ impl Database {
         };
 
         tx.execute(
+            "DELETE FROM tool_images WHERE tool_id = ?1",
+            params![tool_id],
+        )?;
+        {
+            let mut ins_img = tx.prepare(
+                "INSERT INTO tool_images (tool_id, image_path, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (idx, img_path) in effective_images.iter().enumerate() {
+                ins_img.execute(params![tool_id, img_path, idx as i64, now])?;
+            }
+        }
+
+        tx.execute(
             "DELETE FROM tool_work_standards WHERE tool_id = ?1",
             params![tool_id],
         )?;
@@ -774,6 +846,41 @@ impl Database {
 
         tx.commit()?;
         Ok(tool_id)
+    }
+
+    pub fn get_tool_images(&self, tool_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT image_path FROM tool_images WHERE tool_id = ?1 ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![tool_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_tool_images(&self, tool_id: i64, image_paths: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_timestamp();
+        let primary = image_paths.first().cloned();
+        tx.execute(
+            "UPDATE tools SET image_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![primary, now, tool_id],
+        )?;
+        tx.execute(
+            "DELETE FROM tool_images WHERE tool_id = ?1",
+            params![tool_id],
+        )?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO tool_images (tool_id, image_path, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (idx, p) in image_paths.iter().enumerate() {
+                ins.execute(params![tool_id, p, idx as i64, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn delete_tool(&self, tool_id: i64) -> Result<()> {
@@ -1635,6 +1742,18 @@ impl Database {
         }
 
         let now = now_timestamp();
+        let effective_images: Vec<String> = if !new_tool.image_paths.is_empty() {
+            new_tool.image_paths.clone()
+        } else if let Some(ref single) = new_tool.image_path {
+            if !single.trim().is_empty() {
+                vec![single.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let primary_img = effective_images.first().cloned();
         tx.execute(
             "INSERT INTO tools
                 (code, name, category, description, image_path, unit_cost_cents,
@@ -1645,7 +1764,7 @@ impl Database {
                 name,
                 new_tool.category.as_str(),
                 new_tool.description.trim(),
-                new_tool.image_path,
+                primary_img,
                 new_tool.unit_cost_cents,
                 new_tool.central_qty,
                 new_tool.central_location.trim(),
@@ -1656,6 +1775,16 @@ impl Database {
         )
         .with_context(|| format!("Tool code '{}' already exists or is invalid", code))?;
         let new_tool_id = tx.last_insert_rowid();
+
+        {
+            let mut ins_img = tx.prepare(
+                "INSERT INTO tool_images (tool_id, image_path, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (idx, img_path) in effective_images.iter().enumerate() {
+                ins_img.execute(params![new_tool_id, img_path, idx as i64, now])?;
+            }
+        }
 
         {
             let mut ins = tx.prepare(
@@ -1850,6 +1979,7 @@ impl Database {
             category: ToolCategory::Jig,
             description: "Precision anodized aluminum jig for distal lens alignment.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 42500,
             central_qty: 6,
             central_location: "Rack A-01".into(),
@@ -1864,6 +1994,7 @@ impl Database {
             category: ToolCategory::TorqueTool,
             description: "Calibrated preset torque driver for housing fasteners.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 18500,
             central_qty: 5,
             central_location: "Cabinet B-02".into(),
@@ -1878,6 +2009,7 @@ impl Database {
             category: ToolCategory::Fixture,
             description: "Delrin-lined vise fixture used across all 3 standards.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 11200,
             central_qty: 2,
             central_location: "Rack A-03".into(),
@@ -1892,6 +2024,7 @@ impl Database {
             category: ToolCategory::Gauge,
             description: "Go/No-Go optical focus verification gauge.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 64000,
             central_qty: 1,
             central_location: "Safe C-01".into(),
@@ -1906,6 +2039,7 @@ impl Database {
             category: ToolCategory::Consumable,
             description: "Hardened S2 steel driver bit for micro-fasteners.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 1450,
             central_qty: 0, // Out of stock!
             central_location: "Drawer D-11".into(),
@@ -1920,6 +2054,7 @@ impl Database {
             category: ToolCategory::HandTool,
             description: "Non-magnetic ESD-safe tweezers for delicate ribbon placement.".into(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 3200,
             central_qty: 10,
             central_location: "Drawer D-02".into(),
@@ -1981,6 +2116,7 @@ mod tests {
             category: ToolCategory::Fixture,
             description: String::new(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 5000,
             central_qty: 4,
             central_location: "A-1".into(),
@@ -1995,6 +2131,7 @@ mod tests {
             category: ToolCategory::Gauge,
             description: String::new(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 12000,
             central_qty: 2,
             central_location: "C-1".into(),
@@ -2052,6 +2189,7 @@ mod tests {
             category: ToolCategory::Jig,
             description: String::new(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 10000, // $100.00
             central_qty: 5,
             central_location: "R-1".into(),
@@ -2109,6 +2247,7 @@ mod tests {
             category: ToolCategory::TorqueTool,
             description: String::new(),
             image_path: None,
+            image_paths: Vec::new(),
             unit_cost_cents: 8000,
             central_qty: 1,
             central_location: "C-1".into(),
@@ -2167,6 +2306,7 @@ mod tests {
                 category: ToolCategory::Gauge,
                 description: "Digital depth gauge".into(),
                 image_path: None,
+            image_paths: Vec::new(),
                 unit_cost_cents: 9500,
                 central_qty: 2,
                 central_location: "Shelf E-01".into(),
@@ -2233,6 +2373,59 @@ mod tests {
         let restored = db.list_quick_reasons()?;
         assert_eq!(restored.len(), 16);
         assert!(restored.iter().any(|(_, r)| r == "Requotation"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tool_multiple_images_and_migration() -> Result<()> {
+        let db = Database::open_in_memory()?;
+
+        // Simulate a legacy row with only tools.image_path populated
+        let now = now_timestamp();
+        db.conn.execute(
+            "INSERT INTO tools (code, name, category, description, image_path, unit_cost_cents, central_qty, central_location, min_central_qty, created_at, updated_at)
+             VALUES ('LEG-01', 'Legacy Tool', 'Jig', '', 'legacy.png', 1000, 1, 'A-1', 1, ?1, ?1)",
+            params![now],
+        )?;
+        db.init_schema()?;
+        let tools = db.list_tools(&ToolFilter::default())?;
+        assert_eq!(tools[0].image_paths, vec!["legacy.png"]);
+        assert_eq!(tools[0].image_path.as_deref(), Some("legacy.png"));
+
+        // Save multiple ordered images
+        let tid = db.save_tool(&ToolInput {
+            id: None,
+            code: "JIG-M1".into(),
+            name: "Multi Image Jig".into(),
+            category: ToolCategory::Jig,
+            description: String::new(),
+            image_path: None,
+            image_paths: vec![
+                "JIG-M1_01.png".into(),
+                "JIG-M1_02.png".into(),
+                "JIG-M1_03.png".into(),
+            ],
+            unit_cost_cents: 5000,
+            central_qty: 2,
+            central_location: "R-1".into(),
+            min_central_qty: 1,
+            work_standard_links: vec![],
+        })?;
+        let fetched = db.get_tool(tid)?.unwrap();
+        assert_eq!(
+            fetched.image_paths,
+            vec!["JIG-M1_01.png", "JIG-M1_02.png", "JIG-M1_03.png"]
+        );
+        assert_eq!(fetched.image_path.as_deref(), Some("JIG-M1_01.png"));
+
+        // Reorder via set_tool_images
+        db.set_tool_images(tid, &["JIG-M1_03.png".into(), "JIG-M1_01.png".into()])?;
+        assert_eq!(
+            db.get_tool_images(tid)?,
+            vec!["JIG-M1_03.png", "JIG-M1_01.png"]
+        );
+        let after = db.get_tool(tid)?.unwrap();
+        assert_eq!(after.image_path.as_deref(), Some("JIG-M1_03.png"));
         Ok(())
     }
 }

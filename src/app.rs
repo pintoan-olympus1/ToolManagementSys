@@ -8,11 +8,11 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::db::Database;
 use crate::image_store::ImageStore;
-use crate::label_printer::{today_label_date, LabelTab, ReturnLabelState, TextOnlyLabelState};
+use crate::label_printer::{LabelTab, ReturnLabelState, TextOnlyLabelState};
 use crate::models::{
-    cents_to_editable_string, format_cents, DashboardStats, MovementType, ProductModel,
-    RequestKind, RequestPriority, StockMovement, Tool, ToolCategory, ToolFilter, ToolRequest,
-    WorkStandard, Workbench, WorkbenchStockItem,
+    cents_to_editable_string, DashboardStats, MovementType, ProductModel, RequestKind,
+    RequestPriority, StockMovement, Tool, ToolCategory, ToolFilter, ToolRequest, WorkStandard,
+    Workbench, WorkbenchStockItem,
 };
 use crate::ui;
 use crate::updater::{self, ReleaseInfo, UpdaterEvent, UpdaterUiState};
@@ -24,13 +24,39 @@ pub enum ActiveModule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnabledModules {
+    pub tools_management: bool,
+    pub label_printer: bool,
+}
+
+impl Default for EnabledModules {
+    fn default() -> Self {
+        Self {
+            tools_management: true,
+            label_printer: true,
+        }
+    }
+}
+
+impl EnabledModules {
+    pub fn both_enabled(&self) -> bool {
+        self.tools_management && self.label_printer
+    }
+
+    pub fn ensure_at_least_one(&mut self) {
+        if !self.tools_management && !self.label_printer {
+            self.tools_management = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
     Dashboard,
     Catalog,
     Standards,
     Storage,
     Requests,
-    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +83,9 @@ pub struct ToolModalState {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
-    pub image_path: Option<String>,
+    pub image_paths: Vec<String>,
+    pub original_image_paths: Vec<String>,
+    pub selected_image_idx: usize,
     pub unit_cost_str: String,
     pub central_qty: i64,
     pub central_location: String,
@@ -161,12 +189,21 @@ pub enum ConfirmDelete {
     Workbench { id: i64, label: String },
 }
 
+pub struct ImageGalleryModalState {
+    pub tool_code: String,
+    pub tool_name: String,
+    pub images: Vec<String>,
+    pub current_idx: usize,
+}
+
 pub struct JigsToolsApp {
     pub db: Database,
     pub images: ImageStore,
     pub app_data_dir: PathBuf,
+    pub enabled_modules: EnabledModules,
     pub active_module: ActiveModule,
     pub active_tab: AppTab,
+    pub viewing_settings: bool,
     pub ui_settings: ui::UiSettings,
 
     // Label Printer module state
@@ -176,6 +213,8 @@ pub struct JigsToolsApp {
     pub quick_reasons: Vec<(i64, String)>,
     pub new_quick_reason_input: String,
     pub manage_quick_reasons: bool,
+    pub show_print_preview_modal: bool,
+    pub print_preview_zoom: f32,
 
     // In-app GitHub Releases updater state (on-demand from Settings only)
     pub updater_state: UpdaterUiState,
@@ -214,6 +253,7 @@ pub struct JigsToolsApp {
     pub receive_existing_modal: Option<ReceiveExistingModalState>,
     pub quick_restock_modal: Option<QuickRestockModalState>,
     pub confirm_delete: Option<ConfirmDelete>,
+    pub image_gallery_modal: Option<ImageGalleryModalState>,
 
     pub toast: Option<ToastMessage>,
 }
@@ -252,12 +292,38 @@ impl JigsToolsApp {
             .flatten()
             .unwrap_or_default();
 
+        let mut enabled_modules = EnabledModules::default();
+        if let Ok(Some(v)) = db.get_setting("module_tools_enabled") {
+            enabled_modules.tools_management = v != "false";
+        }
+        if let Ok(Some(v)) = db.get_setting("module_printer_enabled") {
+            enabled_modules.label_printer = v != "false";
+        }
+        enabled_modules.ensure_at_least_one();
+
+        let mut active_module = match db
+            .get_setting("last_active_module")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("printer") => ActiveModule::LabelPrinter,
+            _ => ActiveModule::ToolsManagement,
+        };
+        if !enabled_modules.tools_management {
+            active_module = ActiveModule::LabelPrinter;
+        } else if !enabled_modules.label_printer {
+            active_module = ActiveModule::ToolsManagement;
+        }
+
         let mut app = Self {
             db,
             images,
             app_data_dir,
-            active_module: ActiveModule::ToolsManagement,
+            enabled_modules,
+            active_module,
             active_tab: AppTab::Dashboard,
+            viewing_settings: false,
             ui_settings,
             label_tab: LabelTab::ReturnLabel,
             return_label,
@@ -265,6 +331,8 @@ impl JigsToolsApp {
             quick_reasons: Vec::new(),
             new_quick_reason_input: String::new(),
             manage_quick_reasons: false,
+            show_print_preview_modal: false,
+            print_preview_zoom: 1.25,
             updater_state: UpdaterUiState::Idle,
             updater_rx: None,
             updater_github_token,
@@ -295,6 +363,7 @@ impl JigsToolsApp {
             receive_existing_modal: None,
             quick_restock_modal: None,
             confirm_delete: None,
+            image_gallery_modal: None,
             toast: None,
         };
         app.reload_all();
@@ -532,7 +601,9 @@ impl JigsToolsApp {
             name: String::new(),
             category: ToolCategory::Jig,
             description: String::new(),
-            image_path: None,
+            image_paths: Vec::new(),
+            original_image_paths: Vec::new(),
+            selected_image_idx: 0,
             unit_cost_str: "0.00".into(),
             central_qty: 1,
             central_location: String::new(),
@@ -562,7 +633,9 @@ impl JigsToolsApp {
             name: tool.name.clone(),
             category: tool.category,
             description: tool.description.clone(),
-            image_path: tool.image_path.clone(),
+            image_paths: tool.image_paths.clone(),
+            original_image_paths: tool.image_paths.clone(),
+            selected_image_idx: 0,
             unit_cost_str: cents_to_editable_string(tool.unit_cost_cents),
             central_qty: tool.central_qty,
             central_location: tool.central_location.clone(),
@@ -585,7 +658,9 @@ impl JigsToolsApp {
             name: req.new_tool_name.clone().unwrap_or_default(),
             category: ToolCategory::Jig,
             description: req.requester_note.clone(),
-            image_path: None,
+            image_paths: Vec::new(),
+            original_image_paths: Vec::new(),
+            selected_image_idx: 0,
             unit_cost_str: cents_to_editable_string(req.estimated_unit_cost_cents),
             central_qty: req.quantity,
             central_location: String::new(),
@@ -636,6 +711,39 @@ impl JigsToolsApp {
         });
     }
 
+    pub fn set_enabled_modules(&mut self, mut next: EnabledModules) {
+        if !next.tools_management && !next.label_printer {
+            next.ensure_at_least_one();
+        }
+        self.enabled_modules = next;
+        if !next.tools_management {
+            self.active_module = ActiveModule::LabelPrinter;
+        } else if !next.label_printer {
+            self.active_module = ActiveModule::ToolsManagement;
+        }
+
+        let persist_res = (|| -> anyhow::Result<()> {
+            self.db.set_setting(
+                "module_tools_enabled",
+                if next.tools_management { "true" } else { "false" },
+            )?;
+            self.db.set_setting(
+                "module_printer_enabled",
+                if next.label_printer { "true" } else { "false" },
+            )?;
+            let active_str = match self.active_module {
+                ActiveModule::ToolsManagement => "tools",
+                ActiveModule::LabelPrinter => "printer",
+            };
+            self.db.set_setting("last_active_module", active_str)?;
+            Ok(())
+        })();
+
+        if let Err(e) = persist_res {
+            self.notify_err(format!("Failed to save module settings: {}", e));
+        }
+    }
+
     pub fn jump_to_transfer_central_to_bench(&mut self, tool: &Tool) {
         self.transfer_form.movement_type = MovementType::CentralToWorkbench;
         self.transfer_form.tool_id = Some(tool.id);
@@ -644,179 +752,100 @@ impl JigsToolsApp {
         if self.transfer_form.to_workbench_id.is_none() {
             self.transfer_form.to_workbench_id = self.workbenches.first().map(|w| w.id);
         }
+        self.viewing_settings = false;
         self.active_tab = AppTab::Storage;
-    }
-
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let p = ui::palette_for(self.ui_settings.theme);
-
-        egui::TopBottomPanel::top("top_bar")
-            .exact_height(60.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_topbar)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        ui::strong_text("Jigs & Tools Management System")
-                            .size(20.0 * self.ui_settings.font_scale)
-                            .color(p.text_primary),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let alerts = self.stats.total_alert_count();
-                        if alerts > 0 {
-                            let (bg, fg) = if p.dark_mode {
-                                (
-                                    Color32::from_rgb(153, 27, 27),
-                                    Color32::from_rgb(254, 226, 226),
-                                )
-                            } else {
-                                (
-                                    Color32::from_rgb(185, 28, 28),
-                                    Color32::WHITE,
-                                )
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("! {} Low Stock", alerts))
-                                            .size(14.0)
-                                            .color(fg)
-                                            .strong(),
-                                    )
-                                    .fill(bg),
-                                )
-                                .clicked()
-                            {
-                                self.active_module = ActiveModule::ToolsManagement;
-                                self.active_tab = AppTab::Dashboard;
-                            }
-                        }
-
-                        if self.stats.pending_requests_count > 0 {
-                            let (bg, fg) = if p.dark_mode {
-                                (
-                                    Color32::from_rgb(146, 64, 14),
-                                    Color32::from_rgb(254, 243, 199),
-                                )
-                            } else {
-                                (
-                                    Color32::from_rgb(180, 83, 9),
-                                    Color32::WHITE,
-                                )
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "{} Active Requests",
-                                            self.stats.pending_requests_count
-                                        ))
-                                        .size(14.0)
-                                        .color(fg)
-                                        .strong(),
-                                    )
-                                    .fill(bg),
-                                )
-                                .clicked()
-                            {
-                                self.active_module = ActiveModule::ToolsManagement;
-                                self.active_tab = AppTab::Requests;
-                            }
-                        }
-
-                        ui.separator();
-                        ui.label(
-                            ui::strong_text(format!(
-                                "Total Value: {}",
-                                format_cents(self.stats.total_value_cents)
-                            ))
-                            .color(p.success),
-                        );
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "Central: {}  |  Benches: {}",
-                                self.stats.central_units, self.stats.workbench_units
-                            ))
-                            .color(p.text_secondary),
-                        );
-                    });
-                });
-            });
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         let p = ui::palette_for(self.ui_settings.theme);
 
         egui::SidePanel::left("nav_sidebar")
-            .exact_width(235.0)
+            .exact_width(210.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::same(14)),
+                    .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    ui::strong_text("MODULES")
-                        .size(12.5)
-                        .color(p.text_secondary),
-                );
-                ui.add_space(6.0);
+                // Compact App Header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        ui::strong_text("Jigs & Tools")
+                            .size(18.5)
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui::code_badge(ui, &format!("v{}", updater::CURRENT_VERSION));
+                    });
+                });
 
-                for (module, label) in [
-                    (ActiveModule::ToolsManagement, "Tools Management"),
-                    (ActiveModule::LabelPrinter, "Label Printer"),
-                ] {
-                    let selected = self.active_module == module;
-                    let fill = if selected {
-                        p.accent
-                    } else if p.dark_mode {
-                        Color32::from_rgb(39, 52, 73)
-                    } else {
-                        Color32::from_rgb(226, 232, 240)
-                    };
-                    let fg = if selected {
-                        Color32::WHITE
-                    } else {
-                        p.text_primary
-                    };
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 34.0],
-                            egui::Button::new(ui::strong_text(label).size(14.5).color(fg))
-                                .fill(fill)
-                                .corner_radius(6.0),
-                        )
-                        .clicked()
-                    {
-                        self.active_module = module;
-                        if self.active_tab == AppTab::Settings {
-                            self.active_tab = AppTab::Dashboard;
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Module Switcher (hidden automatically in single-module mode)
+                if self.enabled_modules.both_enabled() {
+                    ui.label(
+                        ui::strong_text("MODULES")
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(5.0);
+
+                    for (module, label) in [
+                        (ActiveModule::ToolsManagement, "Tools Management"),
+                        (ActiveModule::LabelPrinter, "Label Printer"),
+                    ] {
+                        let is_current = self.active_module == module;
+                        let is_active = !self.viewing_settings && is_current;
+                        let fill = if is_active {
+                            p.accent
+                        } else if p.dark_mode {
+                            Color32::from_rgb(39, 52, 73)
+                        } else {
+                            Color32::from_rgb(226, 232, 240)
+                        };
+                        let fg = if is_active {
+                            Color32::WHITE
+                        } else {
+                            p.text_primary
+                        };
+                        let stroke = if is_current && self.viewing_settings {
+                            egui::Stroke::new(1.5_f32, p.accent)
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new(ui::strong_text(label).size(14.0).color(fg))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(6.0),
+                            )
+                            .clicked()
+                        {
+                            self.active_module = module;
+                            self.viewing_settings = false;
+                            let active_str = match module {
+                                ActiveModule::ToolsManagement => "tools",
+                                ActiveModule::LabelPrinter => "printer",
+                            };
+                            let _ = self.db.set_setting("last_active_module", active_str);
                         }
+                        ui.add_space(4.0);
                     }
-                    ui.add_space(4.0);
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
                 }
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
-
+                // Main Navigation (contextual to the active module)
                 match self.active_module {
-                    ActiveModule::ToolsManagement => {
-                        ui.label(
-                            ui::strong_text("TOOLS NAVIGATION")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(6.0);
-
+                    ActiveModule::ToolsManagement if self.enabled_modules.tools_management => {
                         let alert_count = self.stats.total_alert_count();
                         let req_count = self.stats.pending_requests_count;
 
@@ -846,30 +875,29 @@ impl JigsToolsApp {
                         let nav_items: &[(AppTab, &str, Option<(i64, Color32, Color32)>)] = &[
                             (
                                 AppTab::Dashboard,
-                                "Dashboard & Alerts",
+                                "Dashboard",
                                 if alert_count > 0 {
                                     Some((alert_count, alert_bg, alert_fg))
                                 } else {
                                     None
                                 },
                             ),
-                            (AppTab::Catalog, "Tools Catalog", None),
-                            (AppTab::Standards, "Models & Standards", None),
-                            (AppTab::Storage, "Storage & Movements", None),
+                            (AppTab::Catalog, "Catalog", None),
+                            (AppTab::Standards, "Standards", None),
+                            (AppTab::Storage, "Storage", None),
                             (
                                 AppTab::Requests,
-                                "Tool Requests",
+                                "Requests",
                                 if req_count > 0 {
                                     Some((req_count, req_bg, req_fg))
                                 } else {
                                     None
                                 },
                             ),
-                            (AppTab::Settings, "Settings", None),
                         ];
 
                         for &(tab, label, badge_info) in nav_items {
-                            let selected = self.active_tab == tab;
+                            let selected = !self.viewing_settings && self.active_tab == tab;
                             let fill = if selected { p.accent } else { Color32::TRANSPARENT };
                             let text_color = if selected {
                                 Color32::WHITE
@@ -886,7 +914,7 @@ impl JigsToolsApp {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             ui::strong_text(label)
-                                                .size(15.0)
+                                                .size(14.5)
                                                 .color(text_color),
                                         );
                                         if let Some((count, bg, fg)) = badge_info {
@@ -904,176 +932,67 @@ impl JigsToolsApp {
 
                             if resp.clicked() {
                                 self.active_tab = tab;
+                                self.viewing_settings = false;
                             }
                             ui.add_space(4.0);
-                        }
-
-                        ui.add_space(16.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(
-                            ui::strong_text("QUICK ACTIONS")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(6.0);
-
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::Button::new("+ Add New Tool"),
-                            )
-                            .clicked()
-                        {
-                            self.open_new_tool_modal();
-                        }
-
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::Button::new("+ Request Tool"),
-                            )
-                            .clicked()
-                        {
-                            self.open_request_modal(
-                                RequestKind::InternalTransfer,
-                                None,
-                                None,
-                                Some(1),
-                                RequestPriority::Normal,
-                            );
-                        }
-
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::Button::new("Move Stock -> Bench"),
-                            )
-                            .clicked()
-                        {
-                            self.transfer_form.movement_type = MovementType::CentralToWorkbench;
-                            self.active_tab = AppTab::Storage;
                         }
                     }
-                    ActiveModule::LabelPrinter => {
-                        ui.label(
-                            ui::strong_text("LABEL PRINTER")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(6.0);
-
-                        let label_nav = [
-                            (LabelTab::ReturnLabel, "Return Label (80x30)"),
-                            (LabelTab::TextOnly, "Text Only Label"),
-                        ];
-                        for (ltab, label) in label_nav {
-                            let selected =
-                                self.active_tab != AppTab::Settings && self.label_tab == ltab;
-                            let fill = if selected { p.accent } else { Color32::TRANSPARENT };
-                            let text_color = if selected {
-                                Color32::WHITE
-                            } else {
-                                p.text_primary
-                            };
-                            let resp = egui::Frame::new()
-                                .fill(fill)
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(10, 9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        ui::strong_text(label)
-                                            .size(15.0)
-                                            .color(text_color),
-                                    );
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() {
-                                self.label_tab = ltab;
-                                self.active_tab = AppTab::Dashboard;
-                            }
-                            ui.add_space(4.0);
-                        }
-
-                        // Settings link in Label Printer mode too
-                        let settings_sel = self.active_tab == AppTab::Settings;
-                        let s_fill = if settings_sel {
-                            p.accent
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let s_fg = if settings_sel {
+                    ActiveModule::LabelPrinter if !self.enabled_modules.both_enabled() => {
+                        let selected = !self.viewing_settings;
+                        let fill = if selected { p.accent } else { Color32::TRANSPARENT };
+                        let text_color = if selected {
                             Color32::WHITE
                         } else {
                             p.text_primary
                         };
-                        let s_resp = egui::Frame::new()
-                            .fill(s_fill)
+                        let resp = egui::Frame::new()
+                            .fill(fill)
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(10, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    ui::strong_text("Settings")
-                                        .size(15.0)
-                                        .color(s_fg),
+                                    ui::strong_text("Label Printer")
+                                        .size(14.5)
+                                        .color(text_color),
                                 );
                             })
                             .response
                             .interact(egui::Sense::click());
-                        if s_resp.clicked() {
-                            self.active_tab = AppTab::Settings;
-                        }
-
-                        ui.add_space(16.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(
-                            ui::strong_text("PRINT ACTIONS")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(6.0);
-
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::Button::new("Local Print (Browser)"),
-                            )
-                            .clicked()
-                        {
-                            ui::printer::trigger_local_print(self);
-                        }
-
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::Button::new("Reset Current Label"),
-                            )
-                            .clicked()
-                        {
-                            match self.label_tab {
-                                LabelTab::ReturnLabel => {
-                                    self.return_label.checks = [false; 7];
-                                    self.return_label.reason.clear();
-                                    self.return_label.date_str = today_label_date();
-                                }
-                                LabelTab::TextOnly => {
-                                    self.text_only_label = TextOnlyLabelState::default();
-                                }
-                            }
+                        if resp.clicked() {
+                            self.viewing_settings = false;
                         }
                     }
+                    _ => {}
                 }
 
+                // Bottom-pinned Global Settings button (single instance across all modes)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Local SQLite • Single-PC Mode")
-                            .size(12.5)
-                            .color(p.text_secondary),
-                    );
+                    let s_fill = if self.viewing_settings {
+                        p.accent
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let s_fg = if self.viewing_settings {
+                        Color32::WHITE
+                    } else {
+                        p.text_primary
+                    };
+                    let s_resp = egui::Frame::new()
+                        .fill(s_fill)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(ui::strong_text("Settings").size(14.5).color(s_fg));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if s_resp.clicked() {
+                        self.viewing_settings = !self.viewing_settings;
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
                 });
             });
     }
@@ -1137,12 +1056,174 @@ impl JigsToolsApp {
         }
     }
 
+    pub fn open_image_gallery(&mut self, tool: &Tool, start_idx: usize) {
+        if tool.image_paths.is_empty() {
+            return;
+        }
+        self.image_gallery_modal = Some(ImageGalleryModalState {
+            tool_code: tool.code.clone(),
+            tool_name: tool.name.clone(),
+            images: tool.image_paths.clone(),
+            current_idx: start_idx.min(tool.image_paths.len() - 1),
+        });
+    }
+
     fn render_shared_modals(&mut self, ctx: &egui::Context) {
         ui::catalog::render_tool_modal(self, ctx);
         ui::requests::render_request_modal(self, ctx);
         ui::requests::render_receive_existing_modal(self, ctx);
         ui::dashboard::render_quick_restock_modal(self, ctx);
+        ui::printer::render_print_preview_modal(self, ctx);
+        self.render_image_gallery_modal(ctx);
         self.render_confirm_delete_modal(ctx);
+    }
+
+    fn render_image_gallery_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.image_gallery_modal.take() else {
+            return;
+        };
+        if modal.images.is_empty() {
+            return;
+        }
+        if modal.current_idx >= modal.images.len() {
+            modal.current_idx = modal.images.len() - 1;
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && modal.current_idx > 0 {
+            modal.current_idx -= 1;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight))
+            && modal.current_idx + 1 < modal.images.len()
+        {
+            modal.current_idx += 1;
+        }
+        let mut keep_open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open_folder = false;
+
+        let title = format!("{} — {} (Images)", modal.tool_code, modal.tool_name);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let p = ui::palette(ui);
+                let cur_name = modal.images[modal.current_idx].clone();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        ui::strong_text(format!(
+                            "Photo {} of {}",
+                            modal.current_idx + 1,
+                            modal.images.len()
+                        ))
+                        .size(14.0)
+                        .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("•  {}", cur_name))
+                            .size(13.5)
+                            .color(p.accent_text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui::compact_button(ui, "Open Images Folder").clicked() {
+                            open_folder = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Large image frame
+                let box_w = 700.0;
+                let box_h = 440.0;
+                egui::Frame::new()
+                    .fill(p.bg_subcard)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(box_w, box_h));
+                        ui.centered_and_justified(|ui| {
+                            if let Some(tex) = self.images.get_texture(ui.ctx(), &cur_name) {
+                                let ts = tex.size_vec2();
+                                let scale = (box_w / ts.x).min(box_h / ts.y);
+                                let draw_sz = ts * scale;
+                                ui.add(egui::Image::new((tex.id(), draw_sz)).corner_radius(4.0));
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("File not found: {}", cur_name))
+                                        .color(p.danger),
+                                );
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                // Navigation + thumbnail strip
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            modal.current_idx > 0,
+                            egui::Button::new("< Prev"),
+                        )
+                        .clicked()
+                    {
+                        modal.current_idx -= 1;
+                    }
+                    if ui
+                        .add_enabled(
+                            modal.current_idx + 1 < modal.images.len(),
+                            egui::Button::new("Next >"),
+                        )
+                        .clicked()
+                    {
+                        modal.current_idx += 1;
+                    }
+
+                    ui.separator();
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("gallery_thumb_strip")
+                        .max_width(450.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (idx, fname) in modal.images.iter().enumerate() {
+                                    let selected = idx == modal.current_idx;
+                                    let border = if selected { p.accent } else { p.border };
+                                    let stroke_w = if selected { 2.0_f32 } else { 1.0_f32 };
+                                    let resp = egui::Frame::new()
+                                        .stroke(egui::Stroke::new(stroke_w, border))
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::same(2))
+                                        .show(ui, |ui| {
+                                            self.images.show_thumbnail(ui, Some(fname), 44.0);
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if resp.clicked() {
+                                        modal.current_idx = idx;
+                                    }
+                                }
+                            });
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui::compact_button(ui, "Close").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+            });
+
+        if open_folder {
+            if let Err(e) = self.images.open_folder_in_explorer() {
+                self.notify_err(e);
+            }
+        }
+        if keep_open {
+            self.image_gallery_modal = Some(modal);
+        }
     }
 
     fn render_confirm_delete_modal(&mut self, ctx: &egui::Context) {
@@ -1197,14 +1278,25 @@ impl JigsToolsApp {
             });
 
         if confirmed {
+            let mut deleted_tool_images: Option<Vec<String>> = None;
             let res = match confirm {
-                ConfirmDelete::Tool { id, .. } => self.db.delete_tool(id),
+                ConfirmDelete::Tool { id, .. } => {
+                    let imgs = self.db.get_tool_images(id).unwrap_or_default();
+                    let r = self.db.delete_tool(id);
+                    if r.is_ok() {
+                        deleted_tool_images = Some(imgs);
+                    }
+                    r
+                }
                 ConfirmDelete::Model { id, .. } => self.db.delete_model(id),
                 ConfirmDelete::WorkStandard { id, .. } => self.db.delete_work_standard(id),
                 ConfirmDelete::Workbench { id, .. } => self.db.delete_workbench(id),
             };
             match res {
                 Ok(()) => {
+                    if let Some(imgs) = deleted_tool_images {
+                        self.images.delete_images(&imgs);
+                    }
                     self.notify_ok(format!("Deleted {}", label));
                     self.reload_all();
                 }
@@ -1219,7 +1311,6 @@ impl JigsToolsApp {
 impl eframe::App for JigsToolsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_updater_events(ctx);
-        self.render_top_bar(ctx);
         self.render_sidebar(ctx);
         self.render_toast(ctx);
 
@@ -1231,18 +1322,18 @@ impl eframe::App for JigsToolsApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                if self.active_module == ActiveModule::LabelPrinter
-                    && self.active_tab != AppTab::Settings
-                {
-                    ui::printer::render(self, ui);
+                if self.viewing_settings {
+                    ui::settings::render(self, ui);
                 } else {
-                    match self.active_tab {
-                        AppTab::Dashboard => ui::dashboard::render(self, ui),
-                        AppTab::Catalog => ui::catalog::render(self, ui),
-                        AppTab::Standards => ui::standards::render(self, ui),
-                        AppTab::Storage => ui::storage::render(self, ui),
-                        AppTab::Requests => ui::requests::render(self, ui),
-                        AppTab::Settings => ui::settings::render(self, ui),
+                    match self.active_module {
+                        ActiveModule::ToolsManagement => match self.active_tab {
+                            AppTab::Dashboard => ui::dashboard::render(self, ui),
+                            AppTab::Catalog => ui::catalog::render(self, ui),
+                            AppTab::Standards => ui::standards::render(self, ui),
+                            AppTab::Storage => ui::storage::render(self, ui),
+                            AppTab::Requests => ui::requests::render(self, ui),
+                        },
+                        ActiveModule::LabelPrinter => ui::printer::render(self, ui),
                     }
                 }
             });

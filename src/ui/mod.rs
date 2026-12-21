@@ -129,8 +129,8 @@ impl FontWeightMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            FontWeightMode::Semibold => "Semibold (Recommended)",
-            FontWeightMode::Bold => "Bold (Thickest)",
+            FontWeightMode::Semibold => "Semibold",
+            FontWeightMode::Bold => "Bold",
             FontWeightMode::Regular => "Regular",
         }
     }
@@ -276,7 +276,6 @@ pub fn apply_ui_settings(ctx: &egui::Context, settings: UiSettings) {
 pub struct Palette {
     pub dark_mode: bool,
     pub bg_panel: Color32,
-    pub bg_topbar: Color32,
     pub bg_sidebar: Color32,
     pub bg_card: Color32,
     pub bg_subcard: Color32,
@@ -289,7 +288,6 @@ pub struct Palette {
     pub text_secondary: Color32,
     pub accent: Color32,
     pub accent_text: Color32,
-    pub teal_text: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
@@ -300,7 +298,6 @@ pub fn palette_for(mode: ThemeMode) -> Palette {
         ThemeMode::Light => Palette {
             dark_mode: false,
             bg_panel: Color32::from_rgb(238, 242, 246),
-            bg_topbar: Color32::from_rgb(255, 255, 255),
             bg_sidebar: Color32::from_rgb(248, 250, 252),
             bg_card: Color32::from_rgb(255, 255, 255),
             bg_subcard: Color32::from_rgb(248, 250, 252),
@@ -313,7 +310,6 @@ pub fn palette_for(mode: ThemeMode) -> Palette {
             text_secondary: Color32::from_rgb(51, 65, 85),
             accent: Color32::from_rgb(29, 78, 216),
             accent_text: Color32::from_rgb(29, 78, 216),
-            teal_text: Color32::from_rgb(15, 118, 110),
             success: Color32::from_rgb(21, 128, 61),
             warning: Color32::from_rgb(180, 83, 9),
             danger: Color32::from_rgb(185, 28, 28),
@@ -321,7 +317,6 @@ pub fn palette_for(mode: ThemeMode) -> Palette {
         ThemeMode::Dark => Palette {
             dark_mode: true,
             bg_panel: Color32::from_rgb(15, 23, 42),
-            bg_topbar: Color32::from_rgb(15, 23, 42),
             bg_sidebar: Color32::from_rgb(21, 30, 50),
             bg_card: Color32::from_rgb(30, 41, 59),
             bg_subcard: Color32::from_rgb(39, 52, 73),
@@ -334,7 +329,6 @@ pub fn palette_for(mode: ThemeMode) -> Palette {
             text_secondary: Color32::from_rgb(203, 213, 225),
             accent: Color32::from_rgb(37, 99, 235),
             accent_text: Color32::from_rgb(147, 197, 253),
-            teal_text: Color32::from_rgb(94, 234, 212),
             success: Color32::from_rgb(74, 222, 128),
             warning: Color32::from_rgb(251, 191, 36),
             danger: Color32::from_rgb(248, 113, 113),

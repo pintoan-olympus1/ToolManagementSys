@@ -2,8 +2,8 @@ use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke};
 
 use crate::app::JigsToolsApp;
 use crate::label_printer::{
-    launch_local_print, today_label_date, LabelFontFamily, LabelTab, TextAlignH, TextAlignV,
-    RETURN_CHECKBOX_LABELS,
+    print_label_native_dialog, today_label_date, LabelFontFamily, LabelTab, PrintOutcome,
+    TextAlignH, TextAlignV, RETURN_CHECKBOX_LABELS,
 };
 use crate::ui;
 
@@ -13,17 +13,20 @@ pub fn trigger_local_print(app: &mut JigsToolsApp) {
         let _ = app.db.set_setting("label_last_technician", &tech);
     }
 
-    match launch_local_print(
-        &app.app_data_dir,
-        app.label_tab,
-        &app.return_label,
-        &app.text_only_label,
-    ) {
-        Ok(_) => {
-            app.notify_ok("Opened Local Print dialog in browser (80x30mm, borderless).");
+    match print_label_native_dialog(app.label_tab, &app.return_label, &app.text_only_label) {
+        Ok(PrintOutcome::SentToPrinter { copies }) => {
+            if copies > 1 {
+                app.notify_ok(format!(
+                    "Sent {} copies to Windows printer (80x30mm).",
+                    copies
+                ));
+            } else {
+                app.notify_ok("Label sent to Windows printer (80x30mm).");
+            }
         }
+        Ok(PrintOutcome::Cancelled) => {}
         Err(e) => {
-            app.notify_err(format!("Failed to open browser print dialog: {}", e));
+            app.notify_err(format!("Printing failed: {}", e));
         }
     }
 }
@@ -54,10 +57,10 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             };
             if ui
                 .add_sized(
-                    [165.0, 44.0],
+                    [130.0, 40.0],
                     egui::Button::new(
-                        RichText::new("Local Print")
-                            .size(16.0)
+                        RichText::new("Print")
+                            .size(15.5)
                             .family(ui::bold_family())
                             .color(Color32::WHITE)
                             .strong(),
@@ -68,6 +71,25 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 .clicked()
             {
                 trigger_local_print(app);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    [110.0, 40.0],
+                    egui::Button::new(
+                        RichText::new("Preview")
+                            .size(14.5)
+                            .family(ui::bold_family())
+                            .color(p.text_primary)
+                            .strong(),
+                    )
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.2_f32, p.border_strong))
+                    .corner_radius(10.0),
+                )
+                .clicked()
+            {
+                app.show_print_preview_modal = true;
             }
         });
     });
@@ -173,7 +195,7 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
             );
             ui.label(
                 RichText::new(
-                    "Click any checkbox or field on the label to fill • Borders are removed when printing",
+                    "Click any checkbox or field on the label to fill • Outer box border is not printed",
                 )
                 .size(13.0)
                 .color(p.text_secondary),
@@ -275,7 +297,7 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                             draw_black_divider(ui);
 
                             // 4. Footer Row (DATE + WORKSHOP TEC.)
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("DATE:")
@@ -307,6 +329,9 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                                         .desired_width(ui.available_width()),
                                 );
                             });
+                            ui.add_space(4.0);
+                            // Horizontal line below Date / Workshop Tec.
+                            draw_black_divider(ui);
                         });
                     });
                 let _ = frame_resp;
@@ -316,22 +341,13 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
             ui::apply_theme(ui.ctx(), app.ui_settings.theme, app.ui_settings.font_scale);
         });
 
-        ui.add_space(22.0);
+        ui.add_space(20.0);
         ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                let total_btn_w = 340.0;
-                let left_pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
-                if left_pad > 0.0 {
-                    ui.add_space(left_pad);
-                }
-                if ui::compact_button(ui, "Clear Checkboxes & Reason").clicked() {
-                    app.return_label.checks = [false; 7];
-                    app.return_label.reason.clear();
-                }
-                if ui::compact_button(ui, "Set Date = Today").clicked() {
-                    app.return_label.date_str = today_label_date();
-                }
-            });
+            if ui::compact_button(ui, "Reset Label").clicked() {
+                app.return_label.checks = [false; 7];
+                app.return_label.reason.clear();
+                app.return_label.date_str = today_label_date();
+            }
         });
     });
 }
@@ -760,4 +776,258 @@ fn render_text_only_controls_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, ava
                 });
             });
     });
+}
+
+pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
+    if !app.show_print_preview_modal {
+        return;
+    }
+
+    let mut keep_open = true;
+    let mut trigger_print = false;
+
+    egui::Window::new("Print Preview (80x30mm — Exact Printed Output)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let p = ui::palette(ui);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Zoom:")
+                        .size(13.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                for (val, label) in [(1.0_f32, "100%"), (1.25_f32, "125%"), (1.5_f32, "150%")] {
+                    let sel = (app.print_preview_zoom - val).abs() < 0.05;
+                    if ui.selectable_label(sel, label).clicked() {
+                        app.print_preview_zoom = val;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("No outer box border • Actual printer output")
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            let zoom = app.print_preview_zoom.clamp(0.8, 1.8);
+            let label_w = 480.0 * zoom;
+            let label_h = 180.0 * zoom;
+
+            // Desk stage so white borderless sticker edges are easy to inspect
+            egui::Frame::new()
+                .fill(Color32::from_rgb(203, 213, 225))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    let (paper, _) = ui.allocate_exact_size(
+                        egui::vec2(label_w, label_h),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(paper);
+
+                    // Subtle paper shadow (not printed)
+                    let shadow = paper.translate(egui::vec2(3.0, 4.0));
+                    painter.rect_filled(shadow, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 45));
+                    // Pure white borderless 80x30mm sticker
+                    painter.rect_filled(paper, 0.0, Color32::WHITE);
+
+                    match app.label_tab {
+                        LabelTab::ReturnLabel => {
+                            draw_return_label_exact_preview(&painter, paper, zoom, &app.return_label);
+                        }
+                        LabelTab::TextOnly => {
+                            draw_text_only_exact_preview(&painter, paper, zoom, &app.text_only_label);
+                        }
+                    }
+                });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui::primary_button(ui, "Select Printer & Print...").clicked() {
+                    trigger_print = true;
+                }
+                if ui.button("Close").clicked() {
+                    keep_open = false;
+                }
+            });
+        });
+
+    if trigger_print {
+        trigger_local_print(app);
+    }
+    if !keep_open {
+        app.show_print_preview_modal = false;
+    }
+}
+
+fn draw_return_label_exact_preview(
+    painter: &egui::Painter,
+    paper: egui::Rect,
+    zoom: f32,
+    ret: &crate::label_printer::ReturnLabelState,
+) {
+    let pad_x = (paper.width() * 2.2) / 80.0;
+    let pad_top = (paper.height() * 1.2) / 30.0;
+    let pad_bot = (paper.height() * 1.4) / 30.0;
+
+    let left = paper.left() + pad_x;
+    let right = paper.right() - pad_x;
+    let top = paper.top() + pad_top;
+    let bottom = paper.bottom() - pad_bot;
+    let inner_w = right - left;
+    let inner_h = bottom - top;
+
+    let y0 = top;
+    let y1 = top + inner_h * 0.22;
+    let y2 = top + inner_h * 0.48;
+    let y3 = top + inner_h * 0.75;
+    let y4 = bottom;
+
+    let line_stroke = Stroke::new((1.1_f32 * zoom).max(1.0_f32), Color32::BLACK);
+    let box_stroke = Stroke::new((1.2_f32 * zoom).max(1.0_f32), Color32::BLACK);
+    let chk_stroke = Stroke::new((1.9_f32 * zoom).max(1.5_f32), Color32::BLACK);
+
+    // 1. Header
+    let hdr_font = FontId::new(14.5 * zoom, FontFamily::Monospace);
+    painter.text(
+        egui::pos2((left + right) * 0.5, (y0 + y1) * 0.5),
+        egui::Align2::CENTER_CENTER,
+        ret.header.trim(),
+        hdr_font,
+        Color32::BLACK,
+    );
+    painter.line_segment([egui::pos2(left, y1), egui::pos2(right, y1)], line_stroke);
+
+    // 2. Checkboxes Row
+    let chk_font = FontId::new(11.5 * zoom, FontFamily::Monospace);
+    let box_sz = ((paper.height() * 3.0) / 30.0).clamp(10.0, (y2 - y1) * 0.65);
+    let lbl_gap = 4.0 * zoom;
+    let mut item_widths = [0.0_f32; 7];
+    let mut total_w = 0.0_f32;
+    let mut galleys = Vec::with_capacity(7);
+    for (i, &lbl) in RETURN_CHECKBOX_LABELS.iter().enumerate() {
+        let g = painter.layout_no_wrap(lbl.to_string(), chk_font.clone(), Color32::BLACK);
+        item_widths[i] = g.size().x + lbl_gap + box_sz;
+        total_w += item_widths[i];
+        galleys.push(g);
+    }
+    let gap = ((inner_w - total_w) / 6.0).max(2.0);
+    let cy = (y1 + y2) * 0.5;
+    let mut cx = left;
+    for (i, g) in galleys.into_iter().enumerate() {
+        let lw = g.size().x;
+        let lh = g.size().y;
+        painter.galley(egui::pos2(cx, cy - lh * 0.5), g, Color32::BLACK);
+        let bx = cx + lw + lbl_gap;
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(bx, cy - box_sz * 0.5),
+            egui::vec2(box_sz, box_sz),
+        );
+        painter.rect_stroke(box_rect, 0.0, box_stroke, egui::StrokeKind::Inside);
+        if ret.checks[i] {
+            let p1 = egui::pos2(box_rect.left() + box_sz * 0.22, box_rect.top() + box_sz * 0.54);
+            let p2 = egui::pos2(box_rect.left() + box_sz * 0.44, box_rect.top() + box_sz * 0.78);
+            let p3 = egui::pos2(box_rect.left() + box_sz * 0.82, box_rect.top() + box_sz * 0.24);
+            painter.line_segment([p1, p2], chk_stroke);
+            painter.line_segment([p2, p3], chk_stroke);
+        }
+        cx += item_widths[i] + gap;
+    }
+    painter.line_segment([egui::pos2(left, y2), egui::pos2(right, y2)], line_stroke);
+
+    // 3. Reason Row + Horizontal line below Reason
+    let r_font = FontId::new(12.5 * zoom, FontFamily::Monospace);
+    let reason_line = format!("Reason: {}", ret.reason.trim());
+    painter.text(
+        egui::pos2(left, (y2 + y3) * 0.5),
+        egui::Align2::LEFT_CENTER,
+        reason_line,
+        r_font,
+        Color32::BLACK,
+    );
+    painter.line_segment([egui::pos2(left, y3), egui::pos2(right, y3)], line_stroke);
+
+    // 4. Footer Row (DATE + WORKSHOP TEC.) + Horizontal line below Date
+    let f_font = FontId::new(11.5 * zoom, FontFamily::Monospace);
+    let date_text = format!("DATE: {}", ret.date_str.trim());
+    let tech_text = format!("WORKSHOP TEC.: {}", ret.technician.trim());
+    painter.text(
+        egui::pos2(left, (y3 + y4) * 0.5),
+        egui::Align2::LEFT_CENTER,
+        date_text,
+        f_font.clone(),
+        Color32::BLACK,
+    );
+    painter.text(
+        egui::pos2(left + inner_w * 0.47, (y3 + y4) * 0.5),
+        egui::Align2::LEFT_CENTER,
+        tech_text,
+        f_font,
+        Color32::BLACK,
+    );
+    painter.line_segment([egui::pos2(left, y4), egui::pos2(right, y4)], line_stroke);
+}
+
+fn draw_text_only_exact_preview(
+    painter: &egui::Painter,
+    paper: egui::Rect,
+    _zoom: f32,
+    txt: &crate::label_printer::TextOnlyLabelState,
+) {
+    let pad_x = (paper.width() * 2.5) / 80.0;
+    let pad_y = (paper.height() * 1.8) / 30.0;
+    let inner = paper.shrink2(egui::vec2(pad_x, pad_y));
+    if txt.text.is_empty() {
+        return;
+    }
+    let family = match txt.font_family {
+        LabelFontFamily::Monospace => FontFamily::Monospace,
+        _ => {
+            if txt.bold {
+                ui::bold_family()
+            } else {
+                FontFamily::Proportional
+            }
+        }
+    };
+    let px = (txt.font_size_pt * (paper.width() / 226.77)).clamp(8.0, 96.0);
+    let galley = painter.layout(
+        txt.text.clone(),
+        FontId::new(px, family),
+        Color32::BLACK,
+        inner.width(),
+    );
+    let g_size = galley.size();
+    let x = match txt.align_h {
+        TextAlignH::Left => inner.left(),
+        TextAlignH::Center => inner.center().x - g_size.x * 0.5,
+        TextAlignH::Right => inner.right() - g_size.x,
+    };
+    let y = match txt.align_v {
+        TextAlignV::Top => inner.top(),
+        TextAlignV::Middle => inner.center().y - g_size.y * 0.5,
+        TextAlignV::Bottom => inner.bottom() - g_size.y,
+    };
+    let pos = egui::pos2(x.max(inner.left()), y.max(inner.top()));
+    painter.galley(pos, galley.clone(), Color32::BLACK);
+    if txt.underline {
+        for row in &galley.rows {
+            let rr = row.rect.translate(pos.to_vec2());
+            painter.line_segment(
+                [
+                    egui::pos2(rr.left(), rr.bottom() - 1.0),
+                    egui::pos2(rr.right(), rr.bottom() - 1.0),
+                ],
+                Stroke::new((px * 0.08).max(1.0_f32), Color32::BLACK),
+            );
+        }
+    }
 }

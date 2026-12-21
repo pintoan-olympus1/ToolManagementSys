@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, RichText};
 
 use crate::app::JigsToolsApp;
-use crate::ui::{self, FontTypeface, FontWeightMode, ThemeMode, UiSettings};
+use crate::ui::{self, FontTypeface, FontWeightMode, ThemeMode};
 use crate::updater::{self, ReleaseInfo, UpdaterUiState};
 
 fn format_mb(bytes: u64) -> String {
@@ -14,71 +14,110 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.heading(RichText::new("Settings").color(p.text_primary));
         ui.label(
-            RichText::new(
-                "Customize appearance, typography, and check for new application releases on GitHub",
-            )
-            .size(14.0)
-            .color(p.text_secondary),
+            RichText::new("Modules, appearance, images folder, and updates")
+                .size(14.0)
+                .color(p.text_secondary),
         );
     });
     ui.add_space(10.0);
 
-    let mut next = app.ui_settings;
-    let mut changed = false;
+    let mut next_modules = app.enabled_modules;
+    let mut modules_changed = false;
+
+    let mut next_ui = app.ui_settings;
+    let mut ui_changed = false;
 
     let updater_state = app.updater_state.clone();
     let mut do_check_update = false;
     let mut do_download_release: Option<ReleaseInfo> = None;
     let mut do_save_token = false;
     let mut do_clear_token = false;
+    let mut do_open_images_folder = false;
+    let mut do_change_images_folder = false;
+    let mut do_reset_images_folder = false;
+    let mut do_scan_images_folder = false;
+    let current_images_dir = app.images.images_dir().display().to_string();
 
     egui::ScrollArea::vertical()
         .id_salt("settings_scroll")
         .show(ui, |ui| {
             ui.columns(2, |cols| {
-                // Left Column: Theme + Font Settings
+                // LEFT COLUMN: Card 1 = Modules | Card 2 = Appearance & Typography
                 ui::card_frame(&cols[0]).show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        ui::strong_text("Appearance & Theme")
-                            .size(17.5)
+                        ui::strong_text("Modules")
+                            .size(17.0)
                             .color(p.text_primary),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Choose the color scheme for all screens, tables, and alerts.")
-                            .size(13.5)
+                        RichText::new("Choose which modules are active on this PC.")
+                            .size(13.0)
                             .color(p.text_secondary),
                     );
                     ui.add_space(10.0);
 
-                    ui.horizontal_wrapped(|ui| {
-                        let light_selected = next.theme == ThemeMode::Light;
-                        let dark_selected = next.theme == ThemeMode::Dark;
-
-                        if ui
-                            .selectable_label(
-                                light_selected,
-                                ui::strong_text("Light Theme (High-Contrast Industrial)")
-                                    .color(p.text_primary),
+                    let tools_can_toggle =
+                        next_modules.label_printer || !next_modules.tools_management;
+                    ui::subcard_frame(ui, next_modules.tools_management).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let resp = ui.add_enabled(
+                                tools_can_toggle,
+                                egui::Checkbox::new(
+                                    &mut next_modules.tools_management,
+                                    ui::strong_text("Tools Management").color(p.text_primary),
+                                ),
+                            );
+                            if resp.changed() {
+                                modules_changed = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Catalog, work standards, storage movements, and tool requests",
                             )
-                            .clicked()
-                        {
-                            next.theme = ThemeMode::Light;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                dark_selected,
-                                ui::strong_text("Dark Theme (High-Contrast Slate)")
-                                    .color(p.text_primary),
-                            )
-                            .clicked()
-                        {
-                            next.theme = ThemeMode::Dark;
-                            changed = true;
-                        }
+                            .size(12.5)
+                            .color(p.text_secondary),
+                        );
                     });
+
+                    ui.add_space(8.0);
+
+                    let printer_can_toggle =
+                        next_modules.tools_management || !next_modules.label_printer;
+                    ui::subcard_frame(ui, next_modules.label_printer).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let resp = ui.add_enabled(
+                                printer_can_toggle,
+                                egui::Checkbox::new(
+                                    &mut next_modules.label_printer,
+                                    ui::strong_text("Label Printer").color(p.text_primary),
+                                ),
+                            );
+                            if resp.changed() {
+                                modules_changed = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("80x30mm Return Label and Text Only printer")
+                                .size(12.5)
+                                .color(p.text_secondary),
+                        );
+                    });
+
+                    if !next_modules.both_enabled() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Single-module mode active (at least one module must remain enabled).",
+                            )
+                            .size(12.5)
+                            .color(p.accent_text),
+                        );
+                    }
                 });
 
                 cols[0].add_space(12.0);
@@ -86,163 +125,181 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 ui::card_frame(&cols[0]).show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        ui::strong_text("Typography & Font Settings")
-                            .size(17.5)
+                        ui::strong_text("Appearance & Typography")
+                            .size(17.0)
                             .color(p.text_primary),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new(
-                            "Adjust font family, stroke thickness, and text zoom for maximum clarity.",
-                        )
-                        .size(13.5)
-                        .color(p.text_secondary),
+                        RichText::new("Changes apply immediately and save automatically.")
+                            .size(13.0)
+                            .color(p.text_secondary),
                     );
                     ui.add_space(12.0);
 
-                    // Font Typeface
-                    ui.label(
-                        ui::strong_text("Font Type (Typeface):")
-                            .size(14.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        egui::ComboBox::from_id_salt("settings_typeface_combo")
-                            .selected_text(next.typeface.label())
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for tf in FontTypeface::ALL {
+                    egui::Grid::new("settings_appearance_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 12.0])
+                        .show(ui, |ui| {
+                            // Theme
+                            ui.label(
+                                ui::strong_text("Theme:")
+                                    .size(14.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(next_ui.theme == ThemeMode::Light, "Light")
+                                    .clicked()
+                                {
+                                    next_ui.theme = ThemeMode::Light;
+                                    ui_changed = true;
+                                }
+                                if ui
+                                    .selectable_label(next_ui.theme == ThemeMode::Dark, "Dark")
+                                    .clicked()
+                                {
+                                    next_ui.theme = ThemeMode::Dark;
+                                    ui_changed = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            // Font Family (dropdown only — no duplicate buttons)
+                            ui.label(
+                                ui::strong_text("Font:")
+                                    .size(14.0)
+                                    .color(p.text_primary),
+                            );
+                            egui::ComboBox::from_id_salt("settings_typeface_combo")
+                                .selected_text(next_ui.typeface.label())
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for tf in FontTypeface::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut next_ui.typeface,
+                                                *tf,
+                                                tf.label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            // Font Weight
+                            ui.label(
+                                ui::strong_text("Weight:")
+                                    .size(14.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.horizontal(|ui| {
+                                for w in FontWeightMode::ALL {
                                     if ui
-                                        .selectable_value(&mut next.typeface, *tf, tf.label())
+                                        .selectable_label(next_ui.weight == *w, w.label())
                                         .clicked()
                                     {
-                                        changed = true;
+                                        next_ui.weight = *w;
+                                        ui_changed = true;
                                     }
                                 }
                             });
+                            ui.end_row();
 
-                        for tf in FontTypeface::ALL {
-                            if ui
-                                .selectable_label(next.typeface == *tf, tf.label())
-                                .clicked()
-                            {
-                                next.typeface = *tf;
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Font Weight / Thickness
-                    ui.label(
-                        ui::strong_text("Font Thickness (Weight):")
-                            .size(14.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for w in FontWeightMode::ALL {
-                            if ui
-                                .selectable_label(next.weight == *w, w.label())
-                                .clicked()
-                            {
-                                next.weight = *w;
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Font Size / Scale
-                    ui.label(
-                        ui::strong_text("Font Size / Scale:")
-                            .size(14.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(6.0);
-
-                    let mut scale_pct = (next.font_scale * 100.0).round() as i32;
-                    ui.horizontal(|ui| {
-                        if ui::compact_button(ui, "A-").clicked() {
-                            next.font_scale = (next.font_scale - 0.10).max(0.85);
-                            changed = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut scale_pct, 85..=135)
-                                    .suffix("%")
-                                    .step_by(5.0),
-                            )
-                            .changed()
-                        {
-                            next.font_scale = (scale_pct as f32 / 100.0).clamp(0.85, 1.35);
-                            changed = true;
-                        }
-                        if ui::compact_button(ui, "A+").clicked() {
-                            next.font_scale = (next.font_scale + 0.10).min(1.35);
-                            changed = true;
-                        }
-                        if ui::compact_button(ui, "Reset 100%").clicked() {
-                            next.font_scale = 1.0;
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Presets:")
-                                .size(13.5)
-                                .color(p.text_secondary),
-                        );
-                        for pct in [90, 100, 110, 120, 130] {
-                            let val = pct as f32 / 100.0;
-                            let is_cur = (next.font_scale - val).abs() < 0.025;
-                            if ui
-                                .selectable_label(is_cur, format!("{}%", pct))
-                                .clicked()
-                            {
-                                next.font_scale = val;
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                    if ui::compact_button(ui, "Reset All Appearance Settings to Default").clicked() {
-                        next = UiSettings::default();
-                        changed = true;
-                    }
+                            // Text Zoom (slider + Reset when non-100%)
+                            ui.label(
+                                ui::strong_text("Zoom:")
+                                    .size(14.0)
+                                    .color(p.text_primary),
+                            );
+                            let mut scale_pct = (next_ui.font_scale * 100.0).round() as i32;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut scale_pct, 85..=135)
+                                            .suffix("%")
+                                            .step_by(5.0),
+                                    )
+                                    .changed()
+                                {
+                                    next_ui.font_scale =
+                                        (scale_pct as f32 / 100.0).clamp(0.85, 1.35);
+                                    ui_changed = true;
+                                }
+                                if scale_pct != 100 && ui::compact_button(ui, "Reset").clicked() {
+                                    next_ui.font_scale = 1.0;
+                                    ui_changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        });
                 });
 
-                // Right Column: Application Version & Updates + Live Preview
+                // RIGHT COLUMN: Card 3 = Tool Images Folder | Card 4 = Application Updates
+                ui::card_frame(&cols[1]).show(&mut cols[1], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        ui::strong_text("Tool Images Folder")
+                            .size(17.0)
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Multiple photos per tool named with its Tool Code reference (e.g. JIG-ALN-190_01.png).",
+                        )
+                        .size(13.0)
+                        .color(p.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui::subcard_frame(ui, false).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(&current_images_dir)
+                                .size(12.5)
+                                .color(p.accent_text),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui::compact_button(ui, "Open Folder").clicked() {
+                            do_open_images_folder = true;
+                        }
+                        if ui::compact_button(ui, "Change...").clicked() {
+                            do_change_images_folder = true;
+                        }
+                        if ui::compact_button(ui, "Reset").clicked() {
+                            do_reset_images_folder = true;
+                        }
+                        if ui::primary_compact_button(ui, "Scan by Reference").clicked() {
+                            do_scan_images_folder = true;
+                        }
+                    });
+                });
+
+                cols[1].add_space(12.0);
+
                 ui::card_frame(&cols[1]).show(&mut cols[1], |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         ui::strong_text("Application Version & Updates")
-                            .size(17.5)
+                            .size(17.0)
                             .color(p.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("Installed Version:")
+                            RichText::new("Installed:")
                                 .size(13.5)
                                 .color(p.text_secondary),
                         );
                         ui::code_badge(ui, &format!("v{}", updater::CURRENT_VERSION));
                         ui.label(
-                            RichText::new(format!("•  Repository: {}", updater::GITHUB_REPO))
-                                .size(13.0)
+                            RichText::new(format!("•  {}", updater::GITHUB_REPO))
+                                .size(12.5)
                                 .color(p.text_secondary),
                         );
                     });
@@ -271,7 +328,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         {
                             do_check_update = true;
                         }
-                        if ui::compact_button(ui, "Open GitHub Releases").clicked() {
+                        if ui::compact_button(ui, "GitHub Releases").clicked() {
                             let _ = webbrowser::open(updater::GITHUB_RELEASES_WEB_URL);
                         }
                     });
@@ -282,7 +339,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         UpdaterUiState::Idle => {
                             ui.label(
                                 RichText::new(
-                                    "Click 'Check for Updates' to check GitHub Releases for a newer version. No background checks run on startup.",
+                                    "Updates are checked on demand only (no background checks on startup).",
                                 )
                                 .size(13.0)
                                 .color(p.text_secondary),
@@ -318,7 +375,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     ui.set_width(ui.available_width());
                                     ui.label(
                                         ui::strong_text(format!(
-                                            "You are running the latest version (v{})  •  Checked at {}",
+                                            "Latest version installed (v{})  •  Checked at {}",
                                             updater::CURRENT_VERSION,
                                             checked_at
                                         ))
@@ -385,7 +442,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     if ui::success_compact_button(
                                         ui,
                                         &format!(
-                                            "Download & Install Update ({})",
+                                            "Download & Install ({})",
                                             info.tag_name
                                         ),
                                     )
@@ -393,7 +450,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     {
                                         do_download_release = Some(info.clone());
                                     }
-                                    if ui::compact_button(ui, "View Release Notes").clicked() {
+                                    if ui::compact_button(ui, "Release Notes").clicked() {
                                         let _ = webbrowser::open(&info.html_url);
                                     }
                                 });
@@ -491,7 +548,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Only needed if the GitHub repository is Private. Enter a fine-grained read-only token with Contents: Read access.",
+                                "Only needed if the GitHub repository is Private (fine-grained read-only Contents permission).",
                             )
                             .size(12.5)
                             .color(p.text_secondary),
@@ -502,9 +559,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                 egui::TextEdit::singleline(&mut app.updater_github_token)
                                     .password(true)
                                     .hint_text("ghp_... or github_pat_...")
-                                    .desired_width(240.0),
+                                    .desired_width(220.0),
                             );
-                            if ui::compact_button(ui, "Save Token").clicked() {
+                            if ui::compact_button(ui, "Save").clicked() {
                                 do_save_token = true;
                             }
                             if ui::compact_button(ui, "Clear").clicked() {
@@ -513,81 +570,14 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         });
                     }
                 });
-
-                cols[1].add_space(12.0);
-
-                ui::card_frame(&cols[1]).show(&mut cols[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        ui::strong_text("Live Preview")
-                            .size(17.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Active: {}  •  {}  •  {}  •  {:.0}%",
-                            match next.theme {
-                                ThemeMode::Light => "Light Theme",
-                                ThemeMode::Dark => "Dark Theme",
-                            },
-                            next.typeface.label(),
-                            next.weight.label(),
-                            next.font_scale * 100.0
-                        ))
-                        .size(13.5)
-                        .color(p.accent_text),
-                    );
-
-                    ui.add_space(12.0);
-                    ui::subcard_frame(ui, false).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.heading(RichText::new("Sample Section Heading").color(p.text_primary));
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Optical Alignment Jig used in WS-001 and WS-003. Body text readability and contrast update immediately when you adjust settings on the left.")
-                                .color(p.text_primary),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui::code_badge(ui, "WS-001");
-                            ui.label(
-                                ui::strong_text("JIG-ALN-190 — $425.00").color(p.text_primary),
-                            );
-                            ui::alert_badge(ui, None);
-                            ui::alert_badge(ui, Some(crate::models::AlertLevel::LowStock));
-                            ui::alert_badge(ui, Some(crate::models::AlertLevel::OutOfStock));
-                        });
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let _ = ui::primary_button(ui, "Primary Action");
-                            let _ = ui::compact_button(ui, "Secondary Action");
-                            let _ = ui::success_compact_button(ui, "Fulfill -> Bench");
-                            let _ = ui::danger_compact_button(ui, "Delete");
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    ui::subcard_frame(ui, true).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            ui::strong_text("Selected Card Highlight Preview")
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Secondary metadata text: Central: 6 (Rack A-01) | Bench: 2",
-                            )
-                            .size(13.5)
-                            .color(p.text_secondary),
-                        );
-                    });
-                });
             });
         });
 
-    if changed {
-        app.save_and_apply_ui_settings(ui.ctx(), next);
+    if modules_changed {
+        app.set_enabled_modules(next_modules);
+    }
+    if ui_changed {
+        app.save_and_apply_ui_settings(ui.ctx(), next_ui);
     }
     if do_save_token {
         app.save_updater_github_token();
@@ -601,5 +591,79 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
     }
     if let Some(release) = do_download_release {
         app.trigger_download_and_install(ui.ctx(), release);
+    }
+    if do_open_images_folder {
+        if let Err(e) = app.images.open_folder_in_explorer() {
+            app.notify_err(e);
+        }
+    }
+    if do_change_images_folder {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Select Tool Images Folder")
+            .pick_folder()
+        {
+            match app.images.set_images_dir(folder.clone()) {
+                Ok(()) => {
+                    let s = folder.display().to_string();
+                    if let Err(e) = app.db.set_setting("images_dir_path", &s) {
+                        app.notify_err(format!("Failed to save folder setting: {}", e));
+                    } else {
+                        app.notify_ok(format!("Images folder updated to {}", s));
+                    }
+                    app.reload_all();
+                }
+                Err(e) => app.notify_err(e),
+            }
+        }
+    }
+    if do_reset_images_folder {
+        let default_dir = app.app_data_dir.join("images");
+        match app.images.set_images_dir(default_dir.clone()) {
+            Ok(()) => {
+                let _ = app.db.set_setting("images_dir_path", "");
+                app.notify_ok(format!(
+                    "Images folder reset to {}",
+                    default_dir.display()
+                ));
+                app.reload_all();
+            }
+            Err(e) => app.notify_err(e),
+        }
+    }
+    if do_scan_images_folder {
+        let snapshot: Vec<(i64, String, Vec<String>)> = app
+            .all_tools
+            .iter()
+            .map(|t| (t.id, t.code.clone(), t.image_paths.clone()))
+            .collect();
+        match app.images.scan_matching_files_for_tools(&snapshot) {
+            Ok(updates) => {
+                let mut linked_tools = 0usize;
+                let mut linked_files = 0usize;
+                for (tool_id, new_list) in updates {
+                    let old_len = snapshot
+                        .iter()
+                        .find(|(id, _, _)| *id == tool_id)
+                        .map(|(_, _, l)| l.len())
+                        .unwrap_or(0);
+                    if let Err(e) = app.db.set_tool_images(tool_id, &new_list) {
+                        app.notify_err(format!("Failed to link scanned images: {}", e));
+                        return;
+                    }
+                    linked_tools += 1;
+                    linked_files += new_list.len().saturating_sub(old_len);
+                }
+                app.reload_all();
+                if linked_tools == 0 {
+                    app.notify_ok("Scan complete — no new reference-matched images found.");
+                } else {
+                    app.notify_ok(format!(
+                        "Linked {} new image(s) across {} tool(s).",
+                        linked_files, linked_tools
+                    ));
+                }
+            }
+            Err(e) => app.notify_err(e),
+        }
     }
 }

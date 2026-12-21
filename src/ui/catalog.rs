@@ -8,6 +8,7 @@ use crate::models::{
 use crate::ui;
 
 enum CatalogAction {
+    ViewImages(usize),
     Edit(usize),
     MoveToBench(usize),
     Request(usize),
@@ -327,7 +328,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         let tool = &app.filtered_tools[idx];
 
                         let tool_id = tool.id;
-                        let img = tool.image_path.clone();
+                        let imgs = tool.image_paths.clone();
                         let code = tool.code.clone();
                         let name = tool.name.clone();
                         let cat = tool.category.as_str().to_string();
@@ -345,7 +346,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         let alert = tool.alert_level();
 
                         row.col(|ui| {
-                            app.images.show_thumbnail(ui, img.as_deref(), 46.0);
+                            if app.images.show_thumbnail_gallery(ui, &imgs, 46.0) {
+                                action = Some(CatalogAction::ViewImages(idx));
+                            }
                         });
                         row.col(|ui| {
                             ui.label(ui::strong_text(&code).color(p.text_primary));
@@ -422,6 +425,11 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
 
     if let Some(act) = action {
         match act {
+            CatalogAction::ViewImages(idx) => {
+                if let Some(t) = app.filtered_tools.get(idx).cloned() {
+                    app.open_image_gallery(&t, 0);
+                }
+            }
             CatalogAction::Edit(idx) => {
                 if let Some(t) = app.filtered_tools.get(idx).cloned() {
                     app.open_edit_tool_modal(&t);
@@ -465,28 +473,127 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
 
     let mut keep_open = true;
     let mut save_clicked = false;
-    let mut pick_image_clicked = false;
+    let mut pick_images_clicked = false;
+    let mut view_large_clicked = false;
 
     egui::Window::new(title)
         .collapsible(false)
         .resizable(true)
-        .default_width(700.0)
+        .default_width(780.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             let p = ui::palette(ui);
-            ui.horizontal(|ui| {
-                // Left column: Image preview + picker
+            ui.horizontal_top(|ui| {
+                // Left column: Multi-image preview, reference filenames & gallery strip
                 ui.vertical(|ui| {
-                    app.images
-                        .show_thumbnail(ui, modal.image_path.as_deref(), 155.0);
-                    ui.add_space(6.0);
-                    if ui.button("Browse Image...").clicked() {
-                        pick_image_clicked = true;
-                    }
-                    if modal.image_path.is_some()
-                        && ui::compact_button(ui, "Remove Image").clicked()
+                    ui.set_width(220.0);
+                    if !modal.image_paths.is_empty()
+                        && modal.selected_image_idx >= modal.image_paths.len()
                     {
-                        modal.image_path = None;
+                        modal.selected_image_idx = modal.image_paths.len() - 1;
+                    }
+
+                    let active_img = modal.image_paths.get(modal.selected_image_idx).cloned();
+                    let thumb_resp = ui
+                        .scope(|ui| {
+                            app.images.show_thumbnail(ui, active_img.as_deref(), 165.0);
+                        })
+                        .response;
+                    if active_img.is_some()
+                        && thumb_resp
+                            .interact(egui::Sense::click())
+                            .on_hover_text("Click to view full size")
+                            .clicked()
+                    {
+                        view_large_clicked = true;
+                    }
+
+                    if let Some(ref fname) = active_img {
+                        let caption = if fname.starts_with("_staging_") {
+                            let safe = crate::image_store::ImageStore::sanitize_reference_for_filename(
+                                &modal.code,
+                            );
+                            if modal.code.trim().is_empty() {
+                                "Will be named <CODE>_NN.png on save".to_string()
+                            } else {
+                                format!("Will rename to {}_NN.png on save", safe)
+                            }
+                        } else {
+                            fname.clone()
+                        };
+                        ui.label(
+                            RichText::new(caption)
+                                .size(11.5)
+                                .color(p.accent_text),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    if ui.button("+ Add Image(s)...").clicked() {
+                        pick_images_clicked = true;
+                    }
+
+                    if !modal.image_paths.is_empty() {
+                        ui.add_space(4.0);
+                        let sel = modal.selected_image_idx;
+                        let count = modal.image_paths.len();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(sel > 0, egui::Button::new("<")).clicked() {
+                                modal.image_paths.swap(sel, sel - 1);
+                                modal.selected_image_idx = sel - 1;
+                            }
+                            if ui
+                                .add_enabled(sel + 1 < count, egui::Button::new(">"))
+                                .clicked()
+                            {
+                                modal.image_paths.swap(sel, sel + 1);
+                                modal.selected_image_idx = sel + 1;
+                            }
+                            if sel > 0 && ui::compact_button(ui, "Set Main").clicked() {
+                                let moved = modal.image_paths.remove(sel);
+                                modal.image_paths.insert(0, moved);
+                                modal.selected_image_idx = 0;
+                            }
+                            if ui::danger_compact_button(ui, "Remove").clicked() {
+                                modal.image_paths.remove(sel);
+                                if modal.selected_image_idx >= modal.image_paths.len()
+                                    && modal.selected_image_idx > 0
+                                {
+                                    modal.selected_image_idx -= 1;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tool_modal_img_strip")
+                            .max_width(220.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (idx, fname) in modal.image_paths.iter().enumerate() {
+                                        let is_sel = idx == modal.selected_image_idx;
+                                        let border = if is_sel { p.accent } else { p.border };
+                                        let sw = if is_sel { 2.0_f32 } else { 1.0_f32 };
+                                        let resp = egui::Frame::new()
+                                            .stroke(egui::Stroke::new(sw, border))
+                                            .corner_radius(4.0)
+                                            .inner_margin(egui::Margin::same(2))
+                                            .show(ui, |ui| {
+                                                app.images.show_thumbnail(ui, Some(fname), 40.0);
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        let tip = if idx == 0 {
+                                            format!("#1 (Main) — {}", fname)
+                                        } else {
+                                            format!("#{} — {}", idx + 1, fname)
+                                        };
+                                        if resp.on_hover_text(tip).clicked() {
+                                            modal.selected_image_idx = idx;
+                                        }
+                                    }
+                                });
+                            });
                     }
                 });
 
@@ -651,19 +758,54 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             });
         });
 
-    if pick_image_clicked {
-        match app.images.pick_and_import_image() {
-            Ok(Some(filename)) => {
-                modal.image_path = Some(filename);
+    if view_large_clicked && !modal.image_paths.is_empty() {
+        app.image_gallery_modal = Some(crate::app::ImageGalleryModalState {
+            tool_code: if modal.code.trim().is_empty() {
+                "Tool".to_string()
+            } else {
+                modal.code.trim().to_string()
+            },
+            tool_name: modal.name.trim().to_string(),
+            images: modal.image_paths.clone(),
+            current_idx: modal.selected_image_idx,
+        });
+    }
+
+    if pick_images_clicked {
+        match app
+            .images
+            .pick_and_import_images(&modal.code, &modal.image_paths)
+        {
+            Ok(added) if !added.is_empty() => {
+                modal.selected_image_idx = modal.image_paths.len();
+                modal.image_paths.extend(added);
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => app.notify_err(e),
         }
     }
 
     if save_clicked {
+        if modal.code.trim().is_empty() {
+            app.notify_err("Tool Code is required.");
+            app.tool_modal = Some(modal);
+            return;
+        }
         let unit_cost_cents = match parse_dollars_to_cents(&modal.unit_cost_str) {
             Ok(c) => c,
+            Err(e) => {
+                app.notify_err(e);
+                app.tool_modal = Some(modal);
+                return;
+            }
+        };
+
+        let finalized_images = match app.images.finalize_tool_images(
+            &modal.code,
+            &modal.image_paths,
+            &modal.original_image_paths,
+        ) {
+            Ok(list) => list,
             Err(e) => {
                 app.notify_err(e);
                 app.tool_modal = Some(modal);
@@ -689,7 +831,8 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             name: modal.name.clone(),
             category: modal.category,
             description: modal.description.clone(),
-            image_path: modal.image_path.clone(),
+            image_path: finalized_images.first().cloned(),
+            image_paths: finalized_images.clone(),
             unit_cost_cents,
             central_qty: modal.central_qty,
             central_location: modal.central_location.clone(),
@@ -723,11 +866,24 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                 app.reload_all();
             }
             Err(e) => {
+                modal.image_paths = finalized_images.clone();
+                modal.original_image_paths = finalized_images;
                 app.notify_err(e);
                 app.tool_modal = Some(modal);
             }
         }
     } else if keep_open {
         app.tool_modal = Some(modal);
+    } else {
+        // Non-destructive Cancel: delete only newly imported files that weren't previously saved
+        let unsaved: Vec<String> = modal
+            .image_paths
+            .iter()
+            .filter(|img| !modal.original_image_paths.contains(*img))
+            .cloned()
+            .collect();
+        if !unsaved.is_empty() {
+            app.images.delete_images(&unsaved);
+        }
     }
 }

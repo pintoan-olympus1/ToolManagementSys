@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{JigsToolsApp, ReceiveExistingModalState, RequestTabFilter};
@@ -26,28 +26,14 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 .color(p.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("+ New Purchase / Restock")
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(180, 83, 9)),
-                )
-                .clicked()
-            {
+            if ui::primary_button(ui, "+ New Request").clicked() {
+                let default_kind = if app.requests_filter == RequestTabFilter::PurchaseRestock {
+                    RequestKind::PurchaseRestock
+                } else {
+                    RequestKind::InternalTransfer
+                };
                 app.open_request_modal(
-                    RequestKind::PurchaseRestock,
-                    None,
-                    None,
-                    Some(1),
-                    RequestPriority::Normal,
-                );
-            }
-            if ui::primary_button(ui, "+ New Internal Request").clicked() {
-                app.open_request_modal(
-                    RequestKind::InternalTransfer,
+                    default_kind,
                     None,
                     None,
                     Some(1),

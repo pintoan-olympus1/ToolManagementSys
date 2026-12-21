@@ -1761,9 +1761,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
- "url",
  "uuid",
  "webbrowser",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
