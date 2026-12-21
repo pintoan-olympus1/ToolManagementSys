@@ -108,7 +108,7 @@ impl ImageStore {
             rect,
             4.0,
             p.bg_subcard,
-            egui::Stroke::new(1.0, p.border_strong),
+            egui::Stroke::new(1.0_f32, p.border_strong),
             egui::StrokeKind::Inside,
         );
         ui.painter().text(

@@ -112,7 +112,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             )
                             .fill(fill)
                             .stroke(if selected {
-                                Stroke::new(1.0, p.border)
+                                Stroke::new(1.0_f32, p.border)
                             } else {
                                 Stroke::NONE
                             })
@@ -195,15 +195,15 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
             ui.scope(|ui| {
                 let mut light = egui::Visuals::light();
                 light.extreme_bg_color = Color32::WHITE;
-                light.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
-                light.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
-                light.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::BLACK);
-                light.widgets.active.fg_stroke = Stroke::new(1.5, Color32::BLACK);
+                light.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+                light.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+                light.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::BLACK);
+                light.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::BLACK);
                 ui.ctx().set_visuals(light);
 
                 let frame_resp = egui::Frame::new()
                     .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.5, Color32::BLACK))
+                    .stroke(Stroke::new(1.5_f32, Color32::BLACK))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_width(label_w - 28.0);
@@ -341,7 +341,7 @@ fn draw_black_divider(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 2.0), egui::Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0, Color32::BLACK),
+        Stroke::new(1.0_f32, Color32::BLACK),
     );
 }
 
@@ -357,7 +357,7 @@ fn draw_label_checkbox(ui: &mut egui::Ui, checked: bool) -> bool {
         rect,
         1.5,
         bg,
-        Stroke::new(1.5, Color32::BLACK),
+        Stroke::new(1.5_f32, Color32::BLACK),
         egui::StrokeKind::Inside,
     );
     if checked {
@@ -366,9 +366,9 @@ fn draw_label_checkbox(ui: &mut egui::Ui, checked: bool) -> bool {
         let p2 = egui::pos2(rect.center().x - 0.8, rect.bottom() - 3.8);
         let p3 = egui::pos2(rect.right() - 3.2, rect.top() + 3.5);
         ui.painter()
-            .line_segment([p1, p2], Stroke::new(2.2, Color32::BLACK));
+            .line_segment([p1, p2], Stroke::new(2.2_f32, Color32::BLACK));
         ui.painter()
-            .line_segment([p2, p3], Stroke::new(2.2, Color32::BLACK));
+            .line_segment([p2, p3], Stroke::new(2.2_f32, Color32::BLACK));
     }
     resp.clicked()
 }
@@ -452,7 +452,7 @@ fn render_quick_reasons_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h:
                         Color32::TRANSPARENT
                     };
                     let row_stroke = if is_active {
-                        Stroke::new(1.0, p.accent)
+                        Stroke::new(1.0_f32, p.accent)
                     } else {
                         Stroke::NONE
                     };
@@ -548,7 +548,7 @@ fn render_text_only_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avai
                 rect,
                 2.0,
                 Color32::WHITE,
-                Stroke::new(1.5, Color32::from_rgb(100, 116, 139)),
+                Stroke::new(1.5_f32, Color32::from_rgb(100, 116, 139)),
                 egui::StrokeKind::Inside,
             );
 

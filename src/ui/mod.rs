@@ -363,7 +363,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode, font_scale: f32) {
 
     visuals.panel_fill = p.bg_panel;
     visuals.window_fill = p.bg_card;
-    visuals.window_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.extreme_bg_color = p.bg_input;
     visuals.faint_bg_color = p.bg_stripe;
     visuals.hyperlink_color = p.accent_text;
@@ -386,38 +386,38 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode, font_scale: f32) {
 
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
     visuals.widgets.noninteractive.weak_bg_fill = p.bg_subcard;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.inactive.bg_fill = btn_inactive;
     visuals.widgets.inactive.weak_bg_fill = btn_inactive;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_strong);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.3, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.3_f32, p.text_primary);
 
     visuals.widgets.hovered.bg_fill = btn_hovered;
     visuals.widgets.hovered.weak_bg_fill = btn_hovered;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, p.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.text_primary);
 
     visuals.widgets.active.bg_fill = btn_active;
     visuals.widgets.active.weak_bg_fill = btn_active;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, p.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.text_primary);
 
     visuals.widgets.open.bg_fill = btn_hovered;
     visuals.widgets.open.weak_bg_fill = btn_hovered;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.5, p.accent);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.5, p.text_primary);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.5_f32, p.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.5_f32, p.text_primary);
 
     visuals.selection = if p.dark_mode {
         egui::style::Selection {
             bg_fill: Color32::from_rgb(37, 99, 235),
-            stroke: Stroke::new(1.5, Color32::WHITE),
+            stroke: Stroke::new(1.5_f32, Color32::WHITE),
         }
     } else {
         egui::style::Selection {
             bg_fill: Color32::from_rgb(219, 234, 254),
-            stroke: Stroke::new(1.5, Color32::from_rgb(29, 78, 216)),
+            stroke: Stroke::new(1.5_f32, Color32::from_rgb(29, 78, 216)),
         }
     };
 
@@ -455,7 +455,7 @@ pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
     let p = palette(ui);
     egui::Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::same(14))
 }
@@ -466,7 +466,7 @@ pub fn subcard_frame(ui: &egui::Ui, selected: bool) -> egui::Frame {
     let fill = if selected { p.bg_selected } else { p.bg_subcard };
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, border))
+        .stroke(Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::same(12))
 }
@@ -474,7 +474,7 @@ pub fn subcard_frame(ui: &egui::Ui, selected: bool) -> egui::Frame {
 pub fn highlight_frame(border: Color32, fill: Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.5, border))
+        .stroke(Stroke::new(1.5_f32, border))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::same(12))
 }
@@ -495,7 +495,7 @@ pub fn compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
                 .strong(),
         )
         .fill(fill)
-        .stroke(Stroke::new(1.0, stroke)),
+        .stroke(Stroke::new(1.0_f32, stroke)),
     )
 }
 
@@ -563,7 +563,7 @@ pub fn danger_compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
                 .strong(),
         )
         .fill(bg)
-        .stroke(Stroke::new(1.0, border)),
+        .stroke(Stroke::new(1.0_f32, border)),
     )
 }
 

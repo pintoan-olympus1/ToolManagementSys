@@ -655,7 +655,7 @@ impl JigsToolsApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_topbar)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
@@ -759,7 +759,7 @@ impl JigsToolsApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
@@ -1118,7 +1118,7 @@ impl JigsToolsApp {
                 .frame(
                     egui::Frame::new()
                         .fill(bg)
-                        .stroke(egui::Stroke::new(1.5, border))
+                        .stroke(egui::Stroke::new(1.5_f32, border))
                         .inner_margin(egui::Margin::symmetric(16, 10)),
                 )
                 .show(ctx, |ui| {
