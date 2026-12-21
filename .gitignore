@@ -8,3 +8,4 @@
 *.download
 /.cargo/config.toml
 /rust-toolchain.toml
+/memory.md
