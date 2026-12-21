@@ -70,6 +70,7 @@ jobs:
           $ErrorActionPreference = "Continue"
           gh release view $tagName *> $null
           $exists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = "Stop"
           if ($exists) {
             Write-Host "Release $tagName already exists. Skipping release creation."
@@ -79,6 +80,7 @@ jobs:
             "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+          exit 0
 
       - name: Build standalone release binary and package assets
         if: steps.check_version.outputs.should_release == 'true'
@@ -86,6 +88,7 @@ jobs:
           $tag = "${{ steps.check_version.outputs.tag_name }}"
           $zipName = "ToolManagementSys-$tag-windows-x64.zip"
           cargo build --release --locked --features bundled-sqlite
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
           New-Item -ItemType Directory -Path "dist" | Out-Null
           Copy-Item "target\release\jigs-and-tools.exe" -Destination "dist\jigs-and-tools.exe" -Force
