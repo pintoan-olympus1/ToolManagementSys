@@ -8,7 +8,10 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::db::Database;
 use crate::image_store::ImageStore;
-use crate::label_printer::{LabelTab, ReturnLabelState, TextOnlyLabelState};
+use crate::label_printer::{
+    LabelFontFamily, LabelFontWeight, LabelLineThickness, LabelTab, ReturnLabelFontSettings,
+    ReturnLabelState, TextOnlyLabelState,
+};
 use crate::models::{
     cents_to_editable_string, DashboardStats, MovementType, ProductModel, RequestKind,
     RequestPriority, StockMovement, Tool, ToolCategory, ToolFilter, ToolRequest, WorkStandard,
@@ -209,6 +212,7 @@ pub struct JigsToolsApp {
     // Label Printer module state
     pub label_tab: LabelTab,
     pub return_label: ReturnLabelState,
+    pub return_label_font: ReturnLabelFontSettings,
     pub text_only_label: TextOnlyLabelState,
     pub quick_reasons: Vec<(i64, String)>,
     pub new_quick_reason_input: String,
@@ -286,6 +290,24 @@ impl JigsToolsApp {
         if let Ok(Some(tech)) = db.get_setting("label_last_technician") {
             return_label.technician = tech;
         }
+        let mut return_label_font = ReturnLabelFontSettings::default();
+        if let Ok(Some(v)) = db.get_setting("label_font_family") {
+            return_label_font.font_family = LabelFontFamily::from_str(&v);
+        }
+        if let Ok(Some(v)) = db.get_setting("label_font_weight") {
+            return_label_font.weight = LabelFontWeight::from_str(&v);
+        }
+        if let Ok(Some(v)) = db.get_setting("label_font_scale") {
+            if let Ok(parsed) = v.parse::<f32>() {
+                return_label_font.size_scale = parsed.clamp(0.80, 1.30);
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("label_line_thickness") {
+            return_label_font.line_thickness = LabelLineThickness::from_str(&v);
+        }
+        if let Ok(Some(v)) = db.get_setting("label_zebra_boost") {
+            return_label_font.zebra_boost = v != "false";
+        }
         let updater_github_token = db
             .get_setting("updater_github_token")
             .ok()
@@ -327,6 +349,7 @@ impl JigsToolsApp {
             ui_settings,
             label_tab: LabelTab::ReturnLabel,
             return_label,
+            return_label_font,
             text_only_label: TextOnlyLabelState::default(),
             quick_reasons: Vec::new(),
             new_quick_reason_input: String::new(),
@@ -394,6 +417,29 @@ impl JigsToolsApp {
 
         if let Err(e) = persist_res {
             self.notify_err(format!("Failed to save settings: {}", e));
+        }
+    }
+
+    pub fn save_return_label_font_settings(&mut self) {
+        let f = self.return_label_font;
+        let persist_res = (|| -> anyhow::Result<()> {
+            self.db
+                .set_setting("label_font_family", f.font_family.as_str())?;
+            self.db
+                .set_setting("label_font_weight", f.weight.as_str())?;
+            self.db
+                .set_setting("label_font_scale", &format!("{:.2}", f.size_scale))?;
+            self.db
+                .set_setting("label_line_thickness", f.line_thickness.as_str())?;
+            self.db.set_setting(
+                "label_zebra_boost",
+                if f.zebra_boost { "true" } else { "false" },
+            )?;
+            Ok(())
+        })();
+
+        if let Err(e) = persist_res {
+            self.notify_err(format!("Failed to save label font settings: {}", e));
         }
     }
 

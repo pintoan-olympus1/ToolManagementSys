@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::Sender;
+use std::sync::{mpsc::Sender, Arc};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -159,24 +159,32 @@ fn user_agent() -> String {
     format!("jigs-and-tools-updater/{}", CURRENT_VERSION)
 }
 
-fn build_http_agent() -> Result<ureq::Agent> {
+fn build_http_agent_with_proxy(proxy_url: Option<&str>) -> Result<ureq::Agent> {
+    let tls = ureq::native_tls::TlsConnector::new()
+        .context("Failed to initialize system TLS connector")?;
+
     let mut builder = ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60));
 
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = ureq::Proxy::new(raw_proxy)
+            .with_context(|| format!("Invalid proxy URL configured: '{}'", raw_proxy))?;
+        builder = builder.proxy(proxy);
+    }
+
+    Ok(builder.build())
+}
+
+fn build_http_agent() -> Result<ureq::Agent> {
     let proxy_env = std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("https_proxy"))
         .or_else(|_| std::env::var("HTTP_PROXY"))
         .or_else(|_| std::env::var("http_proxy"))
         .ok();
 
-    if let Some(proxy_url) = proxy_env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        let proxy = ureq::Proxy::new(&proxy_url)
-            .with_context(|| format!("Invalid proxy URL configured: '{}'", proxy_url))?;
-        builder = builder.proxy(proxy);
-    }
-
-    Ok(builder.build())
+    build_http_agent_with_proxy(proxy_env.as_deref())
 }
 
 fn normalize_token(token: Option<String>) -> Option<String> {
@@ -596,5 +604,59 @@ mod tests {
         );
 
         assert_eq!(parse_sha256_for_asset(&gnu, "missing.exe"), None);
+    }
+
+    #[test]
+    fn test_https_agent_has_native_tls_configured() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let server = std::thread::spawn(move || {
+            while !done_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.write_all(b"PLAIN HTTP\r\n");
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let agent = build_http_agent_with_proxy(None)?;
+        let err = agent
+            .get(&format!("https://127.0.0.1:{}/", addr.port()))
+            .timeout(Duration::from_secs(5))
+            .call()
+            .expect_err("expected TLS handshake failure against plain socket");
+
+        done.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("no TLS backend is configured"),
+            "unexpected NoTlsConfig error: {}",
+            msg
+        );
+        if let ureq::Error::Transport(ref t) = err {
+            assert_ne!(
+                t.kind(),
+                ureq::ErrorKind::UnknownScheme,
+                "HTTPS scheme should be handled by native-tls: {}",
+                t
+            );
+        }
+        Ok(())
     }
 }

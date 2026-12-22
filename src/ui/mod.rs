@@ -175,6 +175,10 @@ pub fn bold_family() -> FontFamily {
     FontFamily::Name("Bold".into())
 }
 
+pub fn heavy_family() -> FontFamily {
+    FontFamily::Name("Heavy".into())
+}
+
 pub fn strong_text(text: impl Into<String>) -> RichText {
     RichText::new(text).family(bold_family()).strong()
 }
@@ -236,6 +240,21 @@ pub fn install_fonts(ctx: &egui::Context, typeface: FontTypeface, weight: FontWe
         bold_chain.insert(0, "win_semibold".to_owned());
     }
     fonts.families.insert(bold_family(), bold_chain);
+
+    let mut heavy_chain = base_fallbacks.clone();
+    if let Some(data) = load_system_font(&[
+        r"C:\Windows\Fonts\ariblk.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ]) {
+        fonts.font_data.insert("win_heavy".to_owned(), data);
+        heavy_chain.insert(0, "win_heavy".to_owned());
+    } else if has_bold {
+        heavy_chain.insert(0, "win_bold".to_owned());
+    } else if has_semibold {
+        heavy_chain.insert(0, "win_semibold".to_owned());
+    }
+    fonts.families.insert(heavy_family(), heavy_chain);
 
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     match weight {

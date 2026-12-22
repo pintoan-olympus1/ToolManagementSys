@@ -108,51 +108,224 @@ impl Default for ReturnLabelState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelFontFamily {
+    Arial,
+    ArialBlack,
+    ArialNarrow,
+    Tahoma,
+    Verdana,
     SansSerif,
     Monospace,
-    Verdana,
-    Tahoma,
-    Arial,
 }
 
 impl LabelFontFamily {
     pub const ALL: &'static [LabelFontFamily] = &[
+        LabelFontFamily::Arial,
+        LabelFontFamily::ArialBlack,
+        LabelFontFamily::ArialNarrow,
+        LabelFontFamily::Tahoma,
+        LabelFontFamily::Verdana,
         LabelFontFamily::SansSerif,
         LabelFontFamily::Monospace,
-        LabelFontFamily::Verdana,
-        LabelFontFamily::Tahoma,
-        LabelFontFamily::Arial,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
-            LabelFontFamily::SansSerif => "Segoe UI / Sans",
-            LabelFontFamily::Monospace => "Monospace (Consolas)",
-            LabelFontFamily::Verdana => "Verdana",
+            LabelFontFamily::Arial => "Arial (Thermal Default)",
+            LabelFontFamily::ArialBlack => "Arial Black (Extra Thick)",
+            LabelFontFamily::ArialNarrow => "Arial Narrow (Compact Bold)",
             LabelFontFamily::Tahoma => "Tahoma",
-            LabelFontFamily::Arial => "Arial",
+            LabelFontFamily::Verdana => "Verdana",
+            LabelFontFamily::SansSerif => "Segoe UI",
+            LabelFontFamily::Monospace => "Consolas (Monospace)",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LabelFontFamily::Arial => "arial",
+            LabelFontFamily::ArialBlack => "arial_black",
+            LabelFontFamily::ArialNarrow => "arial_narrow",
+            LabelFontFamily::Tahoma => "tahoma",
+            LabelFontFamily::Verdana => "verdana",
+            LabelFontFamily::SansSerif => "segoe_ui",
+            LabelFontFamily::Monospace => "consolas",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "arial_black" => LabelFontFamily::ArialBlack,
+            "arial_narrow" => LabelFontFamily::ArialNarrow,
+            "tahoma" => LabelFontFamily::Tahoma,
+            "verdana" => LabelFontFamily::Verdana,
+            "segoe_ui" => LabelFontFamily::SansSerif,
+            "consolas" => LabelFontFamily::Monospace,
+            _ => LabelFontFamily::Arial,
         }
     }
 
     #[cfg(windows)]
     pub fn win32_face_name(&self) -> &'static str {
         match self {
+            LabelFontFamily::Arial => "Arial",
+            LabelFontFamily::ArialBlack => "Arial Black",
+            LabelFontFamily::ArialNarrow => "Arial Narrow",
+            LabelFontFamily::Tahoma => "Tahoma",
+            LabelFontFamily::Verdana => "Verdana",
             LabelFontFamily::SansSerif => "Segoe UI",
             LabelFontFamily::Monospace => "Consolas",
-            LabelFontFamily::Verdana => "Verdana",
-            LabelFontFamily::Tahoma => "Tahoma",
-            LabelFontFamily::Arial => "Arial",
         }
     }
 
     #[cfg(test)]
     pub fn css_stack(&self) -> &'static str {
         match self {
+            LabelFontFamily::Arial => "'Arial', Helvetica, sans-serif",
+            LabelFontFamily::ArialBlack => "'Arial Black', Arial, sans-serif",
+            LabelFontFamily::ArialNarrow => "'Arial Narrow', Arial, sans-serif",
+            LabelFontFamily::Tahoma => "'Tahoma', Geneva, sans-serif",
+            LabelFontFamily::Verdana => "'Verdana', Geneva, sans-serif",
             LabelFontFamily::SansSerif => "'Segoe UI', Arial, sans-serif",
             LabelFontFamily::Monospace => "'Consolas', 'Courier New', monospace",
-            LabelFontFamily::Verdana => "'Verdana', Geneva, sans-serif",
-            LabelFontFamily::Tahoma => "'Tahoma', Geneva, sans-serif",
-            LabelFontFamily::Arial => "'Arial', Helvetica, sans-serif",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelFontWeight {
+    Normal,
+    Bold,
+    Heavy,
+}
+
+impl LabelFontWeight {
+    pub const ALL: &'static [LabelFontWeight] = &[
+        LabelFontWeight::Normal,
+        LabelFontWeight::Bold,
+        LabelFontWeight::Heavy,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LabelFontWeight::Normal => "Normal",
+            LabelFontWeight::Bold => "Bold",
+            LabelFontWeight::Heavy => "Heavy",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LabelFontWeight::Normal => "normal",
+            LabelFontWeight::Bold => "bold",
+            LabelFontWeight::Heavy => "heavy",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "normal" => LabelFontWeight::Normal,
+            "bold" => LabelFontWeight::Bold,
+            _ => LabelFontWeight::Heavy,
+        }
+    }
+
+    pub fn win32_weight(&self) -> i32 {
+        match self {
+            LabelFontWeight::Normal => 400,
+            LabelFontWeight::Bold => 700,
+            LabelFontWeight::Heavy => 900,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelLineThickness {
+    Thin,
+    Medium,
+    Thick,
+}
+
+impl LabelLineThickness {
+    pub const ALL: &'static [LabelLineThickness] = &[
+        LabelLineThickness::Thin,
+        LabelLineThickness::Medium,
+        LabelLineThickness::Thick,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LabelLineThickness::Thin => "Thin",
+            LabelLineThickness::Medium => "Medium",
+            LabelLineThickness::Thick => "Thick",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LabelLineThickness::Thin => "thin",
+            LabelLineThickness::Medium => "medium",
+            LabelLineThickness::Thick => "thick",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "thin" => LabelLineThickness::Thin,
+            "medium" => LabelLineThickness::Medium,
+            _ => LabelLineThickness::Thick,
+        }
+    }
+
+    pub fn divider_mm(&self) -> f32 {
+        match self {
+            LabelLineThickness::Thin => 0.30,
+            LabelLineThickness::Medium => 0.45,
+            LabelLineThickness::Thick => 0.60,
+        }
+    }
+
+    pub fn checkbox_mm(&self) -> f32 {
+        match self {
+            LabelLineThickness::Thin => 0.32,
+            LabelLineThickness::Medium => 0.46,
+            LabelLineThickness::Thick => 0.58,
+        }
+    }
+
+    pub fn checkmark_mm(&self) -> f32 {
+        match self {
+            LabelLineThickness::Thin => 0.52,
+            LabelLineThickness::Medium => 0.68,
+            LabelLineThickness::Thick => 0.85,
+        }
+    }
+
+    pub fn preview_px(&self) -> f32 {
+        match self {
+            LabelLineThickness::Thin => 1.0_f32,
+            LabelLineThickness::Medium => 1.6_f32,
+            LabelLineThickness::Thick => 2.2_f32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReturnLabelFontSettings {
+    pub font_family: LabelFontFamily,
+    pub weight: LabelFontWeight,
+    pub size_scale: f32,
+    pub line_thickness: LabelLineThickness,
+    pub zebra_boost: bool,
+}
+
+impl Default for ReturnLabelFontSettings {
+    fn default() -> Self {
+        Self {
+            font_family: LabelFontFamily::Arial,
+            weight: LabelFontWeight::Heavy,
+            size_scale: 1.05,
+            line_thickness: LabelLineThickness::Thick,
+            zebra_boost: true,
         }
     }
 }
@@ -218,7 +391,8 @@ pub struct TextOnlyLabelState {
     pub text: String,
     pub font_family: LabelFontFamily,
     pub font_size_pt: f32,
-    pub bold: bool,
+    pub weight: LabelFontWeight,
+    pub zebra_boost: bool,
     pub italic: bool,
     pub underline: bool,
     pub align_h: TextAlignH,
@@ -229,9 +403,10 @@ impl Default for TextOnlyLabelState {
     fn default() -> Self {
         Self {
             text: String::new(),
-            font_family: LabelFontFamily::SansSerif,
-            font_size_pt: 14.0,
-            bold: false,
+            font_family: LabelFontFamily::Arial,
+            font_size_pt: 16.0,
+            weight: LabelFontWeight::Bold,
+            zebra_boost: true,
             italic: false,
             underline: false,
             align_h: TextAlignH::Center,
@@ -247,6 +422,7 @@ impl Default for TextOnlyLabelState {
 pub fn print_label_native_dialog(
     tab: LabelTab,
     ret: &ReturnLabelState,
+    ret_font: &ReturnLabelFontSettings,
     txt: &TextOnlyLabelState,
 ) -> Result<PrintOutcome> {
     use anyhow::bail;
@@ -257,7 +433,8 @@ pub fn print_label_native_dialog(
         GetStockObject, LineTo, MoveToEx, Rectangle, SelectObject, SetBkMode, SetTextColor,
         CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
         DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT, HOLLOW_BRUSH,
-        HORZRES, LOGFONTW, LOGPIXELSX, LOGPIXELSY, PS_SOLID, TRANSPARENT, VERTRES,
+        HORZRES, LOGFONTW, LOGPIXELSX, LOGPIXELSY, NONANTIALIASED_QUALITY, PS_SOLID, TRANSPARENT,
+        VERTRES,
     };
     use windows_sys::Win32::Storage::Xps::{EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -292,17 +469,22 @@ pub fn print_label_native_dialog(
         face: &str,
         pt: f32,
         dpi_y: i32,
-        bold: bool,
+        weight: i32,
         italic: bool,
         underline: bool,
+        zebra_crisp: bool,
     ) -> HFONT {
         let mut lf = LOGFONTW::default();
         lf.lfHeight = -((pt * dpi_y as f32) / 72.0).round() as i32;
-        lf.lfWeight = if bold { 700 } else { 400 };
+        lf.lfWeight = weight;
         lf.lfItalic = if italic { 1 } else { 0 };
         lf.lfUnderline = if underline { 1 } else { 0 };
         lf.lfCharSet = DEFAULT_CHARSET;
-        lf.lfQuality = CLEARTYPE_QUALITY;
+        lf.lfQuality = if zebra_crisp {
+            NONANTIALIASED_QUALITY
+        } else {
+            CLEARTYPE_QUALITY
+        };
         for (i, ch) in face.encode_utf16().take(31).enumerate() {
             lf.lfFaceName[i] = ch;
         }
@@ -318,15 +500,34 @@ pub fn print_label_native_dialog(
         DeleteObject(pen);
     }
 
-    unsafe fn draw_text_in_rect(hdc: HDC, text: &str, rect: &mut RECT, flags: u32) {
+    unsafe fn draw_text_in_rect(
+        hdc: HDC,
+        text: &str,
+        rect: &mut RECT,
+        flags: u32,
+        zebra_boost: bool,
+        dpi_x: i32,
+    ) {
         if text.is_empty() {
             return;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, rect, flags);
+        if zebra_boost {
+            let dx = (dpi_x / 203).clamp(1, 3);
+            let mut r2 = *rect;
+            r2.left += dx;
+            r2.right += dx;
+            DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut r2, flags);
+        }
     }
 
-    unsafe fn measure_single_line_width(hdc: HDC, text: &str) -> i32 {
+    unsafe fn measure_single_line_width(
+        hdc: HDC,
+        text: &str,
+        zebra_boost: bool,
+        dpi_x: i32,
+    ) -> i32 {
         if text.is_empty() {
             return 0;
         }
@@ -344,7 +545,12 @@ pub fn print_label_native_dialog(
             &mut r,
             DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
         );
-        r.right - r.left
+        let extra = if zebra_boost {
+            (dpi_x / 203).clamp(1, 3) + 2
+        } else {
+            0
+        };
+        (r.right - r.left) + extra
     }
 
     unsafe fn render_return_label_gdi(
@@ -353,10 +559,11 @@ pub fn print_label_native_dialog(
         dpi_x: i32,
         dpi_y: i32,
         ret: &ReturnLabelState,
+        ret_font: &ReturnLabelFontSettings,
     ) {
-        let pad_x = mm_to_px(2.2, dpi_x);
+        let pad_x = mm_to_px(2.0, dpi_x);
         let pad_top = mm_to_px(1.2, dpi_y);
-        let pad_bot = mm_to_px(1.4, dpi_y);
+        let pad_bot = mm_to_px(1.5, dpi_y);
 
         let left = target.left + pad_x;
         let right = (target.left + target.width - pad_x).max(left + 20);
@@ -366,20 +573,26 @@ pub fn print_label_native_dialog(
         let inner_h = bottom - top;
 
         let y0 = top;
-        let y1 = top + (inner_h * 22) / 100;
-        let y2 = top + (inner_h * 48) / 100;
-        let y3 = top + (inner_h * 75) / 100;
+        let y1 = top + (inner_h * 23) / 100;
+        let y2 = top + (inner_h * 49) / 100;
+        let y3 = top + (inner_h * 76) / 100;
         let y4 = bottom;
 
-        let div_pen_w = mm_to_px(0.28, dpi_y).max(1);
-        let box_pen_w = mm_to_px(0.30, dpi_y).max(1);
-        let chk_pen_w = mm_to_px(0.50, dpi_y).max(2);
+        let div_pen_w = mm_to_px(ret_font.line_thickness.divider_mm(), dpi_y).max(1);
+        let box_pen_w = mm_to_px(ret_font.line_thickness.checkbox_mm(), dpi_y).max(1);
+        let chk_pen_w = mm_to_px(ret_font.line_thickness.checkmark_mm(), dpi_y).max(2);
+
+        let face = ret_font.font_family.win32_face_name();
+        let weight = ret_font.weight.win32_weight();
+        let scale = ret_font.size_scale.clamp(0.80, 1.30);
+        let boost = ret_font.zebra_boost;
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, 0x0000_0000);
 
         // 1. Header Row (no outer frame)
-        let f_header = make_font("Consolas", 8.8, dpi_y, true, false, false);
+        let hdr_pt = (9.5 * scale).clamp(7.0, 12.2);
+        let f_header = make_font(face, hdr_pt, dpi_y, weight.max(700), false, false, boost);
         let old_font = SelectObject(hdc, f_header);
         let mut hdr_rect = RECT {
             left,
@@ -392,26 +605,39 @@ pub fn print_label_native_dialog(
             ret.header.trim(),
             &mut hdr_rect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, old_font);
         DeleteObject(f_header);
         draw_hline(hdc, left, right, y1, div_pen_w);
 
         // 2. Interactive Checkboxes Row
-        let f_chk = make_font("Consolas", 7.2, dpi_y, true, false, false);
+        let chk_pt = (8.0 * scale).clamp(6.4, 9.6);
+        let f_chk = make_font(face, chk_pt, dpi_y, weight, false, false, boost);
         let old_font = SelectObject(hdc, f_chk);
         let box_sz = mm_to_px(3.0, dpi_y).max(8).min((y2 - y1 - 4).max(8));
-        let lbl_gap = mm_to_px(0.8, dpi_x).max(2);
+        let mut lbl_gap = mm_to_px(0.8, dpi_x).max(2);
         let count = RETURN_CHECKBOX_LABELS.len();
+        let mut label_widths = [0i32; 7];
         let mut item_widths = [0i32; 7];
         let mut total_items_w = 0i32;
         for (i, &lbl) in RETURN_CHECKBOX_LABELS.iter().enumerate() {
-            let lw = measure_single_line_width(hdc, lbl);
+            let lw = measure_single_line_width(hdc, lbl, boost, dpi_x);
+            label_widths[i] = lw;
             item_widths[i] = lw + lbl_gap + box_sz;
             total_items_w += item_widths[i];
         }
+        if total_items_w > inner_w - 6 {
+            lbl_gap = 1;
+            total_items_w = 0;
+            for i in 0..count {
+                item_widths[i] = label_widths[i] + lbl_gap + box_sz;
+                total_items_w += item_widths[i];
+            }
+        }
         let gap_between = if count > 1 {
-            ((inner_w - total_items_w) / (count as i32 - 1)).max(mm_to_px(0.6, dpi_x))
+            ((inner_w - total_items_w) / (count as i32 - 1)).max(1)
         } else {
             0
         };
@@ -423,7 +649,7 @@ pub fn print_label_native_dialog(
 
         let mut cursor_x = left;
         for (i, &lbl) in RETURN_CHECKBOX_LABELS.iter().enumerate() {
-            let lw = measure_single_line_width(hdc, lbl);
+            let lw = label_widths[i];
             let mut lbl_rect = RECT {
                 left: cursor_x,
                 top: y1,
@@ -435,6 +661,8 @@ pub fn print_label_native_dialog(
                 lbl,
                 &mut lbl_rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                boost,
+                dpi_x,
             );
 
             let bx1 = cursor_x + lw + lbl_gap;
@@ -468,12 +696,13 @@ pub fn print_label_native_dialog(
         DeleteObject(f_chk);
         draw_hline(hdc, left, right, y2, div_pen_w);
 
-        // 3. Reason Row + Horizontal line below Reason
-        let f_reason_lbl = make_font("Consolas", 7.8, dpi_y, true, false, false);
-        let f_reason_val = make_font("Consolas", 7.8, dpi_y, false, false, false);
+        // 3. Reason Row + Horizontal line below Reason (thick weight on BOTH label & value)
+        let reason_pt = (8.6 * scale).clamp(6.8, 11.2);
+        let f_reason_lbl = make_font(face, reason_pt, dpi_y, weight.max(700), false, false, boost);
+        let f_reason_val = make_font(face, reason_pt, dpi_y, weight, false, false, boost);
         let old_font = SelectObject(hdc, f_reason_lbl);
         let reason_lbl = "Reason: ";
-        let rlw = measure_single_line_width(hdc, reason_lbl);
+        let rlw = measure_single_line_width(hdc, reason_lbl, boost, dpi_x);
         let mut rl_rect = RECT {
             left,
             top: y2,
@@ -485,6 +714,8 @@ pub fn print_label_native_dialog(
             reason_lbl,
             &mut rl_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, f_reason_val);
         let mut rv_rect = RECT {
@@ -498,6 +729,8 @@ pub fn print_label_native_dialog(
             ret.reason.trim(),
             &mut rv_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, old_font);
         DeleteObject(f_reason_lbl);
@@ -505,15 +738,16 @@ pub fn print_label_native_dialog(
         draw_hline(hdc, left, right, y3, div_pen_w);
 
         // 4. Footer Row (DATE + WORKSHOP TEC.) + Horizontal line below Date
-        let f_foot_lbl = make_font("Consolas", 7.3, dpi_y, true, false, false);
-        let f_foot_val = make_font("Consolas", 7.3, dpi_y, false, false, false);
+        let foot_pt = (8.0 * scale).clamp(6.5, 10.2);
+        let f_foot_lbl = make_font(face, foot_pt, dpi_y, weight.max(700), false, false, boost);
+        let f_foot_val = make_font(face, foot_pt, dpi_y, weight, false, false, boost);
         let split_left_end = left + (inner_w * 45) / 100;
         let split_right_start = left + (inner_w * 47) / 100;
 
         // DATE
         let old_font = SelectObject(hdc, f_foot_lbl);
         let date_lbl = "DATE: ";
-        let dlw = measure_single_line_width(hdc, date_lbl);
+        let dlw = measure_single_line_width(hdc, date_lbl, boost, dpi_x);
         let mut dl_rect = RECT {
             left,
             top: y3,
@@ -525,6 +759,8 @@ pub fn print_label_native_dialog(
             date_lbl,
             &mut dl_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, f_foot_val);
         let mut dv_rect = RECT {
@@ -538,12 +774,14 @@ pub fn print_label_native_dialog(
             ret.date_str.trim(),
             &mut dv_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
 
         // WORKSHOP TEC.
         SelectObject(hdc, f_foot_lbl);
         let tech_lbl = "WORKSHOP TEC.: ";
-        let tlw = measure_single_line_width(hdc, tech_lbl);
+        let tlw = measure_single_line_width(hdc, tech_lbl, boost, dpi_x);
         let mut tl_rect = RECT {
             left: split_right_start,
             top: y3,
@@ -555,6 +793,8 @@ pub fn print_label_native_dialog(
             tech_lbl,
             &mut tl_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, f_foot_val);
         let mut tv_rect = RECT {
@@ -568,6 +808,8 @@ pub fn print_label_native_dialog(
             ret.technician.trim(),
             &mut tv_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            boost,
+            dpi_x,
         );
         SelectObject(hdc, old_font);
         DeleteObject(f_foot_lbl);
@@ -596,9 +838,10 @@ pub fn print_label_native_dialog(
             txt.font_family.win32_face_name(),
             txt.font_size_pt.clamp(6.0, 72.0),
             dpi_y,
-            txt.bold,
+            txt.weight.win32_weight(),
             txt.italic,
             txt.underline,
+            txt.zebra_boost,
         );
         let old_font = SelectObject(hdc, font);
 
@@ -643,6 +886,19 @@ pub fn print_label_native_dialog(
                 &mut draw_rect,
                 DT_WORDBREAK | align_flag | DT_NOPREFIX,
             );
+            if txt.zebra_boost {
+                let dx = (dpi_x / 203).clamp(1, 3);
+                let mut r2 = draw_rect;
+                r2.left += dx;
+                r2.right += dx;
+                DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut r2,
+                    DT_WORDBREAK | align_flag | DT_NOPREFIX,
+                );
+            }
         }
 
         SelectObject(hdc, old_font);
@@ -706,7 +962,9 @@ pub fn print_label_native_dialog(
                 bail!("Failed to start page in Windows print job.");
             }
             match tab {
-                LabelTab::ReturnLabel => render_return_label_gdi(hdc, target, dpi_x, dpi_y, ret),
+                LabelTab::ReturnLabel => {
+                    render_return_label_gdi(hdc, target, dpi_x, dpi_y, ret, ret_font)
+                }
                 LabelTab::TextOnly => render_text_only_gdi(hdc, target, dpi_x, dpi_y, txt),
             }
             if EndPage(hdc) <= 0 {
@@ -724,6 +982,7 @@ pub fn print_label_native_dialog(
 pub fn print_label_native_dialog(
     _tab: LabelTab,
     _ret: &ReturnLabelState,
+    _ret_font: &ReturnLabelFontSettings,
     _txt: &TextOnlyLabelState,
 ) -> Result<PrintOutcome> {
     anyhow::bail!("Native Windows Print Dialog is only supported on Windows.")
@@ -783,7 +1042,7 @@ pub fn generate_print_html(
             let escaped = html_escape(&txt.text);
             let font_stack = txt.font_family.css_stack();
             let size_pt = txt.font_size_pt.clamp(6.0, 72.0);
-            let weight = if txt.bold { "700" } else { "400" };
+            let weight = txt.weight.win32_weight();
             let style = if txt.italic { "italic" } else { "normal" };
             let deco = if txt.underline { "underline" } else { "none" };
             let align_h = txt.align_h.css_value();
@@ -867,6 +1126,28 @@ mod tests {
     }
 
     #[test]
+    fn test_return_label_font_settings_persistence_roundtrip() {
+        let def = ReturnLabelFontSettings::default();
+        assert_eq!(def.font_family, LabelFontFamily::Arial);
+        assert_eq!(def.weight, LabelFontWeight::Heavy);
+        assert_eq!(def.line_thickness, LabelLineThickness::Thick);
+        assert!(def.zebra_boost);
+        assert!((def.size_scale - 1.05).abs() < 0.001);
+
+        for ff in LabelFontFamily::ALL {
+            assert_eq!(LabelFontFamily::from_str(ff.as_str()), *ff);
+        }
+        for w in LabelFontWeight::ALL {
+            assert_eq!(LabelFontWeight::from_str(w.as_str()), *w);
+        }
+        for lt in LabelLineThickness::ALL {
+            assert_eq!(LabelLineThickness::from_str(lt.as_str()), *lt);
+        }
+        assert_eq!(LabelFontWeight::Heavy.win32_weight(), 900);
+        assert!(LabelLineThickness::Thick.divider_mm() > LabelLineThickness::Thin.divider_mm());
+    }
+
+    #[test]
     fn test_generate_return_label_html_borderless_and_escaped() {
         let mut ret = ReturnLabelState::default();
         ret.checks[0] = true; // Sub
@@ -899,7 +1180,8 @@ mod tests {
             text: "Line 1\nLine 2 & <More>".into(),
             font_family: LabelFontFamily::Verdana,
             font_size_pt: 22.0,
-            bold: true,
+            weight: LabelFontWeight::Heavy,
+            zebra_boost: true,
             italic: true,
             underline: true,
             align_h: TextAlignH::Right,
@@ -909,7 +1191,7 @@ mod tests {
         assert!(html.contains("size: 80mm 30mm;"));
         assert!(html.contains("border: none !important;"));
         assert!(html.contains("font-size: 22.0pt;"));
-        assert!(html.contains("font-weight: 700;"));
+        assert!(html.contains("font-weight: 900;"));
         assert!(html.contains("font-style: italic;"));
         assert!(html.contains("text-decoration: underline;"));
         assert!(html.contains("text-align: right;"));

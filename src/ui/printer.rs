@@ -2,10 +2,31 @@ use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke};
 
 use crate::app::JigsToolsApp;
 use crate::label_printer::{
-    print_label_native_dialog, today_label_date, LabelFontFamily, LabelTab, PrintOutcome,
-    TextAlignH, TextAlignV, RETURN_CHECKBOX_LABELS,
+    print_label_native_dialog, today_label_date, LabelFontFamily, LabelFontWeight,
+    LabelLineThickness, LabelTab, PrintOutcome, ReturnLabelFontSettings, TextAlignH, TextAlignV,
+    RETURN_CHECKBOX_LABELS,
 };
 use crate::ui;
+
+fn resolve_preview_egui_family(
+    family: LabelFontFamily,
+    weight: LabelFontWeight,
+    zebra_boost: bool,
+) -> FontFamily {
+    match family {
+        LabelFontFamily::Monospace => FontFamily::Monospace,
+        LabelFontFamily::ArialBlack => ui::heavy_family(),
+        _ => {
+            if weight == LabelFontWeight::Heavy && zebra_boost {
+                ui::heavy_family()
+            } else if weight != LabelFontWeight::Normal {
+                ui::bold_family()
+            } else {
+                FontFamily::Proportional
+            }
+        }
+    }
+}
 
 pub fn trigger_local_print(app: &mut JigsToolsApp) {
     let tech = app.return_label.technician.trim().to_string();
@@ -13,7 +34,12 @@ pub fn trigger_local_print(app: &mut JigsToolsApp) {
         let _ = app.db.set_setting("label_last_technician", &tech);
     }
 
-    match print_label_native_dialog(app.label_tab, &app.return_label, &app.text_only_label) {
+    match print_label_native_dialog(
+        app.label_tab,
+        &app.return_label,
+        &app.return_label_font,
+        &app.text_only_label,
+    ) {
         Ok(PrintOutcome::SentToPrinter { copies }) => {
             if copies > 1 {
                 app.notify_ok(format!(
@@ -208,6 +234,21 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
         let label_h = label_w * (30.0 / 80.0);
         let side_pad = ((ui.available_width() - label_w) * 0.5).max(0.0);
 
+        let ret_font = app.return_label_font;
+        let preview_family = resolve_preview_egui_family(
+            ret_font.font_family,
+            ret_font.weight,
+            ret_font.zebra_boost,
+        );
+        let f_scale = ret_font.size_scale.clamp(0.80, 1.30);
+        let div_px = ret_font.line_thickness.preview_px();
+        let chk_box_stroke_px = (div_px * 1.1).max(1.2_f32);
+        let chk_mark_stroke_px = (div_px * 1.45).max(1.8_f32);
+        let hdr_px = (15.5 * f_scale).clamp(12.5, 19.5);
+        let chk_px = (12.0 * f_scale).clamp(10.0, 13.5);
+        let reason_px = (13.5 * f_scale).clamp(11.0, 16.5);
+        let foot_px = (12.5 * f_scale).clamp(10.5, 15.0);
+
         ui.horizontal(|ui| {
             if side_pad > 0.0 {
                 ui.add_space(side_pad);
@@ -236,7 +277,7 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                             ui.vertical_centered(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.return_label.header)
-                                        .font(FontId::new(16.0, FontFamily::Monospace))
+                                        .font(FontId::new(hdr_px, preview_family.clone()))
                                         .text_color(Color32::BLACK)
                                         .horizontal_align(egui::Align::Center)
                                         .frame(false)
@@ -244,24 +285,29 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                                 );
                             });
 
-                            draw_black_divider(ui);
+                            draw_black_divider(ui, div_px);
 
                             // 2. Interactive Checkboxes Row
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                let spacing = ((label_w - 40.0) / 7.0 - 58.0).max(4.0);
+                                let spacing = ((label_w - 40.0) / 7.0 - (54.0 + chk_px * 0.6)).max(2.0);
                                 for (idx, &chk_label) in RETURN_CHECKBOX_LABELS.iter().enumerate() {
                                     let checked = &mut app.return_label.checks[idx];
                                     let lbl_resp = ui.add(
                                         egui::Label::new(
                                             RichText::new(chk_label)
-                                                .font(FontId::new(13.0, FontFamily::Monospace))
+                                                .font(FontId::new(chk_px, preview_family.clone()))
                                                 .color(Color32::BLACK)
                                                 .strong(),
                                         )
                                         .sense(egui::Sense::click()),
                                     );
-                                    let box_clicked = draw_label_checkbox(ui, *checked);
+                                    let box_clicked = draw_label_checkbox(
+                                        ui,
+                                        *checked,
+                                        chk_box_stroke_px,
+                                        chk_mark_stroke_px,
+                                    );
                                     if lbl_resp.clicked() || box_clicked {
                                         *checked = !*checked;
                                     }
@@ -272,57 +318,57 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                             });
                             ui.add_space(4.0);
 
-                            draw_black_divider(ui);
+                            draw_black_divider(ui, div_px);
 
                             // 3. Reason Row
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Reason:")
-                                        .font(FontId::new(14.0, FontFamily::Monospace))
+                                        .font(FontId::new(reason_px, preview_family.clone()))
                                         .color(Color32::BLACK)
                                         .strong(),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.return_label.reason)
-                                        .font(FontId::new(14.0, FontFamily::Monospace))
+                                        .font(FontId::new(reason_px, preview_family.clone()))
                                         .text_color(Color32::BLACK)
                                         .hint_text("...")
                                         .frame(false)
                                         .desired_width(ui.available_width()),
                                 );
                             });
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
 
-                            draw_black_divider(ui);
+                            draw_black_divider(ui, div_px);
 
                             // 4. Footer Row (DATE + WORKSHOP TEC.)
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("DATE:")
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .font(FontId::new(foot_px, preview_family.clone()))
                                         .color(Color32::BLACK)
                                         .strong(),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.return_label.date_str)
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .font(FontId::new(foot_px, preview_family.clone()))
                                         .text_color(Color32::BLACK)
                                         .frame(false)
-                                        .desired_width(105.0),
+                                        .desired_width(110.0),
                                 );
 
-                                ui.add_space(18.0);
+                                ui.add_space(14.0);
                                 ui.label(
                                     RichText::new("WORKSHOP TEC.:")
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .font(FontId::new(foot_px, preview_family.clone()))
                                         .color(Color32::BLACK)
                                         .strong(),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.return_label.technician)
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .font(FontId::new(foot_px, preview_family.clone()))
                                         .text_color(Color32::BLACK)
                                         .hint_text("...")
                                         .frame(false)
@@ -331,7 +377,7 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                             });
                             ui.add_space(4.0);
                             // Horizontal line below Date / Workshop Tec.
-                            draw_black_divider(ui);
+                            draw_black_divider(ui, div_px);
                         });
                     });
                 let _ = frame_resp;
@@ -341,7 +387,7 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
             ui::apply_theme(ui.ctx(), app.ui_settings.theme, app.ui_settings.font_scale);
         });
 
-        ui.add_space(20.0);
+        ui.add_space(14.0);
         ui.vertical_centered(|ui| {
             if ui::compact_button(ui, "Reset Label").clicked() {
                 app.return_label.checks = [false; 7];
@@ -349,19 +395,134 @@ fn render_return_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h
                 app.return_label.date_str = today_label_date();
             }
         });
+
+        ui.add_space(14.0);
+
+        // In-tab Zebra Thermal & Font Settings panel
+        let mut font_changed = false;
+        ui::subcard_frame(ui, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    ui::strong_text("FONT & ZEBRA THERMAL SETTINGS")
+                        .size(13.5)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui::compact_button(ui, "Reset Defaults").clicked() {
+                        app.return_label_font = ReturnLabelFontSettings::default();
+                        font_changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            egui::Grid::new("ret_label_font_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Font:").strong().color(p.text_primary));
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("ret_label_font_combo")
+                            .selected_text(app.return_label_font.font_family.label())
+                            .width(215.0)
+                            .show_ui(ui, |ui| {
+                                for ff in LabelFontFamily::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.return_label_font.font_family,
+                                            *ff,
+                                            ff.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        font_changed = true;
+                                    }
+                                }
+                            });
+
+                        ui.separator();
+                        ui.label(RichText::new("Thickness:").strong().color(p.text_primary));
+                        for w in LabelFontWeight::ALL {
+                            if ui
+                                .selectable_label(app.return_label_font.weight == *w, w.label())
+                                .clicked()
+                            {
+                                app.return_label_font.weight = *w;
+                                font_changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Size:").strong().color(p.text_primary));
+                    ui.horizontal_wrapped(|ui| {
+                        let mut pct = (app.return_label_font.size_scale * 100.0).round() as i32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 80..=130)
+                                    .suffix("%")
+                                    .step_by(5.0),
+                            )
+                            .changed()
+                        {
+                            app.return_label_font.size_scale =
+                                (pct as f32 / 100.0).clamp(0.80, 1.30);
+                            font_changed = true;
+                        }
+
+                        ui.separator();
+                        ui.label(RichText::new("Lines:").strong().color(p.text_primary));
+                        for lt in LabelLineThickness::ALL {
+                            if ui
+                                .selectable_label(
+                                    app.return_label_font.line_thickness == *lt,
+                                    lt.label(),
+                                )
+                                .clicked()
+                            {
+                                app.return_label_font.line_thickness = *lt;
+                                font_changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut app.return_label_font.zebra_boost,
+                    "Zebra Thermal Boost (crisp 1-bit non-antialiased + extra dark strokes)",
+                )
+                .changed()
+            {
+                font_changed = true;
+            }
+        });
+
+        if font_changed {
+            app.save_return_label_font_settings();
+        }
     });
 }
 
-fn draw_black_divider(ui: &mut egui::Ui) {
+fn draw_black_divider(ui: &mut egui::Ui, stroke_px: f32) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 2.0), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(w, stroke_px.max(2.0)), egui::Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0_f32, Color32::BLACK),
+        Stroke::new(stroke_px.max(1.0_f32), Color32::BLACK),
     );
 }
 
-fn draw_label_checkbox(ui: &mut egui::Ui, checked: bool) -> bool {
+fn draw_label_checkbox(
+    ui: &mut egui::Ui,
+    checked: bool,
+    box_stroke_px: f32,
+    chk_stroke_px: f32,
+) -> bool {
     let size = 16.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let bg = if resp.hovered() {
@@ -373,7 +534,7 @@ fn draw_label_checkbox(ui: &mut egui::Ui, checked: bool) -> bool {
         rect,
         1.5,
         bg,
-        Stroke::new(1.5_f32, Color32::BLACK),
+        Stroke::new(box_stroke_px.max(1.2_f32), Color32::BLACK),
         egui::StrokeKind::Inside,
     );
     if checked {
@@ -382,9 +543,9 @@ fn draw_label_checkbox(ui: &mut egui::Ui, checked: bool) -> bool {
         let p2 = egui::pos2(rect.center().x - 0.8, rect.bottom() - 3.8);
         let p3 = egui::pos2(rect.right() - 3.2, rect.top() + 3.5);
         ui.painter()
-            .line_segment([p1, p2], Stroke::new(2.2_f32, Color32::BLACK));
+            .line_segment([p1, p2], Stroke::new(chk_stroke_px.max(1.8_f32), Color32::BLACK));
         ui.painter()
-            .line_segment([p2, p3], Stroke::new(2.2_f32, Color32::BLACK));
+            .line_segment([p2, p3], Stroke::new(chk_stroke_px.max(1.8_f32), Color32::BLACK));
     }
     resp.clicked()
 }
@@ -576,16 +737,11 @@ fn render_text_only_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avai
                 app.text_only_label.text.as_str()
             };
 
-            let family = match app.text_only_label.font_family {
-                LabelFontFamily::Monospace => FontFamily::Monospace,
-                _ => {
-                    if app.text_only_label.bold {
-                        ui::bold_family()
-                    } else {
-                        FontFamily::Proportional
-                    }
-                }
-            };
+            let family = resolve_preview_egui_family(
+                app.text_only_label.font_family,
+                app.text_only_label.weight,
+                app.text_only_label.zebra_boost,
+            );
 
             // Scale pt to preview canvas (~1.85 px per pt at 576px width for 80mm)
             let preview_px = (app.text_only_label.font_size_pt * (label_w / 302.0)).clamp(10.0, 96.0);
@@ -636,12 +792,13 @@ fn render_text_only_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avai
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "Font: {} • {:.0} pt • {} / {}{}{}{}",
+                    "Font: {} • {:.0} pt • {} • {} / {}{}{}{}",
                     app.text_only_label.font_family.label(),
                     app.text_only_label.font_size_pt,
+                    app.text_only_label.weight.label(),
                     app.text_only_label.align_h.label(),
                     app.text_only_label.align_v.label(),
-                    if app.text_only_label.bold { " • Bold" } else { "" },
+                    if app.text_only_label.zebra_boost { " • Zebra Boost" } else { "" },
                     if app.text_only_label.italic { " • Italic" } else { "" },
                     if app.text_only_label.underline { " • Underline" } else { "" },
                 ))
@@ -738,13 +895,26 @@ fn render_text_only_controls_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, ava
 
                 ui.add_space(12.0);
                 ui.label(
-                    ui::strong_text("Font Style:")
+                    ui::strong_text("Font Thickness (Weight):")
                         .size(14.0)
                         .color(p.text_primary),
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut app.text_only_label.bold, "Bold");
+                    for w in LabelFontWeight::ALL {
+                        ui.selectable_value(&mut app.text_only_label.weight, *w, w.label());
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    ui::strong_text("Style & Thermal:")
+                        .size(14.0)
+                        .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut app.text_only_label.zebra_boost, "Zebra Thermal Boost");
                     ui.checkbox(&mut app.text_only_label.italic, "Italic (on print)");
                     ui.checkbox(&mut app.text_only_label.underline, "Underline");
                 });
@@ -841,7 +1011,13 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
 
                     match app.label_tab {
                         LabelTab::ReturnLabel => {
-                            draw_return_label_exact_preview(&painter, paper, zoom, &app.return_label);
+                            draw_return_label_exact_preview(
+                                &painter,
+                                paper,
+                                zoom,
+                                &app.return_label,
+                                &app.return_label_font,
+                            );
                         }
                         LabelTab::TextOnly => {
                             draw_text_only_exact_preview(&painter, paper, zoom, &app.text_only_label);
@@ -873,10 +1049,11 @@ fn draw_return_label_exact_preview(
     paper: egui::Rect,
     zoom: f32,
     ret: &crate::label_printer::ReturnLabelState,
+    ret_font: &ReturnLabelFontSettings,
 ) {
-    let pad_x = (paper.width() * 2.2) / 80.0;
+    let pad_x = (paper.width() * 2.0) / 80.0;
     let pad_top = (paper.height() * 1.2) / 30.0;
-    let pad_bot = (paper.height() * 1.4) / 30.0;
+    let pad_bot = (paper.height() * 1.5) / 30.0;
 
     let left = paper.left() + pad_x;
     let right = paper.right() - pad_x;
@@ -886,17 +1063,25 @@ fn draw_return_label_exact_preview(
     let inner_h = bottom - top;
 
     let y0 = top;
-    let y1 = top + inner_h * 0.22;
-    let y2 = top + inner_h * 0.48;
-    let y3 = top + inner_h * 0.75;
+    let y1 = top + inner_h * 0.23;
+    let y2 = top + inner_h * 0.49;
+    let y3 = top + inner_h * 0.76;
     let y4 = bottom;
 
-    let line_stroke = Stroke::new((1.1_f32 * zoom).max(1.0_f32), Color32::BLACK);
-    let box_stroke = Stroke::new((1.2_f32 * zoom).max(1.0_f32), Color32::BLACK);
-    let chk_stroke = Stroke::new((1.9_f32 * zoom).max(1.5_f32), Color32::BLACK);
+    let line_px = ret_font.line_thickness.preview_px();
+    let line_stroke = Stroke::new((line_px * zoom).max(1.0_f32), Color32::BLACK);
+    let box_stroke = Stroke::new((line_px * 1.05 * zoom).max(1.1_f32), Color32::BLACK);
+    let chk_stroke = Stroke::new((line_px * 1.45 * zoom).max(1.6_f32), Color32::BLACK);
+
+    let fam = resolve_preview_egui_family(
+        ret_font.font_family,
+        ret_font.weight,
+        ret_font.zebra_boost,
+    );
+    let f_scale = ret_font.size_scale.clamp(0.80, 1.30);
 
     // 1. Header
-    let hdr_font = FontId::new(14.5 * zoom, FontFamily::Monospace);
+    let hdr_font = FontId::new((14.5 * f_scale).clamp(11.5, 18.0) * zoom, fam.clone());
     painter.text(
         egui::pos2((left + right) * 0.5, (y0 + y1) * 0.5),
         egui::Align2::CENTER_CENTER,
@@ -907,9 +1092,9 @@ fn draw_return_label_exact_preview(
     painter.line_segment([egui::pos2(left, y1), egui::pos2(right, y1)], line_stroke);
 
     // 2. Checkboxes Row
-    let chk_font = FontId::new(11.5 * zoom, FontFamily::Monospace);
+    let chk_font = FontId::new((11.2 * f_scale).clamp(9.2, 12.6) * zoom, fam.clone());
     let box_sz = ((paper.height() * 3.0) / 30.0).clamp(10.0, (y2 - y1) * 0.65);
-    let lbl_gap = 4.0 * zoom;
+    let lbl_gap = 3.5 * zoom;
     let mut item_widths = [0.0_f32; 7];
     let mut total_w = 0.0_f32;
     let mut galleys = Vec::with_capacity(7);
@@ -919,7 +1104,7 @@ fn draw_return_label_exact_preview(
         total_w += item_widths[i];
         galleys.push(g);
     }
-    let gap = ((inner_w - total_w) / 6.0).max(2.0);
+    let gap = ((inner_w - total_w) / 6.0).max(1.5);
     let cy = (y1 + y2) * 0.5;
     let mut cx = left;
     for (i, g) in galleys.into_iter().enumerate() {
@@ -944,7 +1129,7 @@ fn draw_return_label_exact_preview(
     painter.line_segment([egui::pos2(left, y2), egui::pos2(right, y2)], line_stroke);
 
     // 3. Reason Row + Horizontal line below Reason
-    let r_font = FontId::new(12.5 * zoom, FontFamily::Monospace);
+    let r_font = FontId::new((12.5 * f_scale).clamp(10.0, 15.5) * zoom, fam.clone());
     let reason_line = format!("Reason: {}", ret.reason.trim());
     painter.text(
         egui::pos2(left, (y2 + y3) * 0.5),
@@ -956,7 +1141,7 @@ fn draw_return_label_exact_preview(
     painter.line_segment([egui::pos2(left, y3), egui::pos2(right, y3)], line_stroke);
 
     // 4. Footer Row (DATE + WORKSHOP TEC.) + Horizontal line below Date
-    let f_font = FontId::new(11.5 * zoom, FontFamily::Monospace);
+    let f_font = FontId::new((11.5 * f_scale).clamp(9.2, 13.8) * zoom, fam);
     let date_text = format!("DATE: {}", ret.date_str.trim());
     let tech_text = format!("WORKSHOP TEC.: {}", ret.technician.trim());
     painter.text(
@@ -988,16 +1173,7 @@ fn draw_text_only_exact_preview(
     if txt.text.is_empty() {
         return;
     }
-    let family = match txt.font_family {
-        LabelFontFamily::Monospace => FontFamily::Monospace,
-        _ => {
-            if txt.bold {
-                ui::bold_family()
-            } else {
-                FontFamily::Proportional
-            }
-        }
-    };
+    let family = resolve_preview_egui_family(txt.font_family, txt.weight, txt.zebra_boost);
     let px = (txt.font_size_pt * (paper.width() / 226.77)).clamp(8.0, 96.0);
     let galley = painter.layout(
         txt.text.clone(),
