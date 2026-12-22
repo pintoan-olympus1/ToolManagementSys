@@ -2,6 +2,7 @@
 
 mod app;
 mod db;
+mod excel_io;
 mod image_store;
 mod label_printer;
 mod models;

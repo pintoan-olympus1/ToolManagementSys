@@ -316,12 +316,40 @@ pub struct ToolWorkStandardLink {
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
+pub struct ToolModelLink {
+    pub model_id: i64,
+    pub model_code: String,
+    pub model_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkStandardFilter {
+    #[default]
+    All,
+    Unassigned,
+    Specific(i64),
+}
+
+impl WorkStandardFilter {
+    pub fn specific_id(self) -> Option<i64> {
+        match self {
+            WorkStandardFilter::Specific(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Tool {
     pub id: i64,
     pub code: String,
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
+    pub process: String,
+    pub verification_status: String,
+    pub evidence_source: String,
     pub image_path: Option<String>,
     pub image_paths: Vec<String>,
     pub unit_cost_cents: i64,
@@ -330,6 +358,7 @@ pub struct Tool {
     pub min_central_qty: i64,
     pub workbench_qty: i64,
     pub work_standards: Vec<ToolWorkStandardLink>,
+    pub models: Vec<ToolModelLink>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -370,7 +399,8 @@ impl Tool {
 pub struct ToolFilter {
     pub search: String,
     pub model_id: Option<i64>,
-    pub work_standard_id: Option<i64>,
+    pub work_standard: WorkStandardFilter,
+    pub tool_id: Option<i64>,
     pub category: Option<String>,
     pub low_stock_only: bool,
 }
@@ -382,6 +412,9 @@ pub struct ToolInput {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
+    pub process: String,
+    pub verification_status: String,
+    pub evidence_source: String,
     pub image_path: Option<String>,
     pub image_paths: Vec<String>,
     pub unit_cost_cents: i64,
@@ -390,6 +423,8 @@ pub struct ToolInput {
     pub min_central_qty: i64,
     /// Pairs of `(work_standard_id, required_qty)`
     pub work_standard_links: Vec<(i64, i64)>,
+    /// Direct model links (`tool_models`)
+    pub model_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +573,9 @@ mod tests {
             name: "Test Jig".into(),
             category: ToolCategory::Jig,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: vec![],
             unit_cost_cents: 1500,
@@ -546,6 +584,7 @@ mod tests {
             min_central_qty: 2,
             workbench_qty: 3,
             work_standards: vec![],
+            models: vec![],
             created_at: String::new(),
             updated_at: String::new(),
         };

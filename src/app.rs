@@ -7,6 +7,7 @@ use chrono::Local;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::db::Database;
+use crate::excel_io::{self, ParsedToolImport};
 use crate::image_store::ImageStore;
 use crate::label_printer::{
     LabelFontFamily, LabelFontWeight, LabelLineThickness, LabelTab, ReturnLabelFontSettings,
@@ -86,6 +87,9 @@ pub struct ToolModalState {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
+    pub process: String,
+    pub verification_status: String,
+    pub evidence_source: String,
     pub image_paths: Vec<String>,
     pub original_image_paths: Vec<String>,
     pub selected_image_idx: usize,
@@ -95,6 +99,15 @@ pub struct ToolModalState {
     pub min_central_qty: i64,
     /// Map of work_standard_id -> (selected, required_qty)
     pub ws_assignments: BTreeMap<i64, (bool, i64)>,
+    /// Map of model_id -> selected (direct tool_models link)
+    pub model_assignments: BTreeMap<i64, bool>,
+}
+
+pub struct ImportModalState {
+    pub file_path: Option<PathBuf>,
+    pub parsed: Option<ParsedToolImport>,
+    pub error: Option<String>,
+    pub auto_link_images: bool,
 }
 
 pub struct ModelModalState {
@@ -249,6 +262,7 @@ pub struct JigsToolsApp {
 
     // Modals & forms
     pub tool_modal: Option<ToolModalState>,
+    pub import_modal: Option<ImportModalState>,
     pub model_modal: Option<ModelModalState>,
     pub ws_modal: Option<WorkStandardModalState>,
     pub workbench_modal: Option<WorkbenchModalState>,
@@ -378,6 +392,7 @@ impl JigsToolsApp {
             movement_filter_type: None,
             requests_filter: RequestTabFilter::Active,
             tool_modal: None,
+            import_modal: None,
             model_modal: None,
             ws_modal: None,
             workbench_modal: None,
@@ -636,8 +651,13 @@ impl JigsToolsApp {
     pub fn open_new_tool_modal(&mut self) {
         let mut ws_assignments = BTreeMap::new();
         for ws in &self.work_standards {
-            let preselected = self.catalog_filter.work_standard_id == Some(ws.id);
+            let preselected = self.catalog_filter.work_standard.specific_id() == Some(ws.id);
             ws_assignments.insert(ws.id, (preselected, 1));
+        }
+        let mut model_assignments = BTreeMap::new();
+        for m in &self.models {
+            let preselected = self.catalog_filter.model_id == Some(m.id);
+            model_assignments.insert(m.id, preselected);
         }
         self.tool_modal = Some(ToolModalState {
             editing_id: None,
@@ -647,6 +667,9 @@ impl JigsToolsApp {
             name: String::new(),
             category: ToolCategory::Jig,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_paths: Vec::new(),
             original_image_paths: Vec::new(),
             selected_image_idx: 0,
@@ -655,6 +678,7 @@ impl JigsToolsApp {
             central_location: String::new(),
             min_central_qty: 1,
             ws_assignments,
+            model_assignments,
         });
     }
 
@@ -671,6 +695,11 @@ impl JigsToolsApp {
                 ws_assignments.insert(ws.id, (false, 1));
             }
         }
+        let mut model_assignments = BTreeMap::new();
+        for m in &self.models {
+            let linked = tool.models.iter().any(|tm| tm.model_id == m.id);
+            model_assignments.insert(m.id, linked);
+        }
         self.tool_modal = Some(ToolModalState {
             editing_id: Some(tool.id),
             receive_request_id: None,
@@ -679,6 +708,9 @@ impl JigsToolsApp {
             name: tool.name.clone(),
             category: tool.category,
             description: tool.description.clone(),
+            process: tool.process.clone(),
+            verification_status: tool.verification_status.clone(),
+            evidence_source: tool.evidence_source.clone(),
             image_paths: tool.image_paths.clone(),
             original_image_paths: tool.image_paths.clone(),
             selected_image_idx: 0,
@@ -687,6 +719,7 @@ impl JigsToolsApp {
             central_location: tool.central_location.clone(),
             min_central_qty: tool.min_central_qty,
             ws_assignments,
+            model_assignments,
         });
     }
 
@@ -696,6 +729,10 @@ impl JigsToolsApp {
             let preselected = req.work_standard_id == Some(ws.id);
             ws_assignments.insert(ws.id, (preselected, 1));
         }
+        let mut model_assignments = BTreeMap::new();
+        for m in &self.models {
+            model_assignments.insert(m.id, false);
+        }
         self.tool_modal = Some(ToolModalState {
             editing_id: None,
             receive_request_id: Some(req.id),
@@ -704,6 +741,9 @@ impl JigsToolsApp {
             name: req.new_tool_name.clone().unwrap_or_default(),
             category: ToolCategory::Jig,
             description: req.requester_note.clone(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_paths: Vec::new(),
             original_image_paths: Vec::new(),
             selected_image_idx: 0,
@@ -712,7 +752,142 @@ impl JigsToolsApp {
             central_location: String::new(),
             min_central_qty: 1,
             ws_assignments,
+            model_assignments,
         });
+    }
+
+    pub fn find_default_tooltable_xlsx(&self) -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(parent) = self.app_data_dir.parent() {
+            candidates.push(parent.join("tooltable").join("tooltable.xlsx"));
+            candidates.push(parent.join("tooltable.xlsx"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("tooltable").join("tooltable.xlsx"));
+            candidates.push(cwd.join("tooltable.xlsx"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    pub fn open_import_modal(&mut self) {
+        let mut state = ImportModalState {
+            file_path: None,
+            parsed: None,
+            error: None,
+            auto_link_images: true,
+        };
+        if let Some(default_path) = self.find_default_tooltable_xlsx() {
+            match excel_io::parse_tool_table_xlsx(&default_path) {
+                Ok(parsed) => {
+                    state.file_path = Some(default_path);
+                    state.parsed = Some(parsed);
+                }
+                Err(e) => {
+                    state.file_path = Some(default_path);
+                    state.error = Some(e.to_string());
+                }
+            }
+        }
+        self.import_modal = Some(state);
+    }
+
+    pub fn load_import_preview(&mut self, path: PathBuf) {
+        let auto_link = self
+            .import_modal
+            .as_ref()
+            .map(|m| m.auto_link_images)
+            .unwrap_or(true);
+        match excel_io::parse_tool_table_file(&path) {
+            Ok(parsed) => {
+                self.import_modal = Some(ImportModalState {
+                    file_path: Some(path),
+                    parsed: Some(parsed),
+                    error: None,
+                    auto_link_images: auto_link,
+                });
+            }
+            Err(e) => {
+                self.import_modal = Some(ImportModalState {
+                    file_path: Some(path),
+                    parsed: None,
+                    error: Some(e.to_string()),
+                    auto_link_images: auto_link,
+                });
+            }
+        }
+    }
+
+    pub fn execute_import(&mut self, parsed: &ParsedToolImport, auto_link_images: bool) {
+        match self.db.import_tool_rows(&parsed.rows) {
+            Ok(summary) => {
+                let mut linked_imgs = 0usize;
+                if auto_link_images {
+                    if let Ok(all_tools) = self.db.list_tools(&ToolFilter::default()) {
+                        let scan_input: Vec<(i64, String, Vec<String>)> = all_tools
+                            .iter()
+                            .map(|t| (t.id, t.code.clone(), t.image_paths.clone()))
+                            .collect();
+                        if let Ok(updates) = self.images.scan_matching_files_for_tools(&scan_input)
+                        {
+                            for (tool_id, updated_list) in updates {
+                                let prev_len = all_tools
+                                    .iter()
+                                    .find(|t| t.id == tool_id)
+                                    .map(|t| t.image_paths.len())
+                                    .unwrap_or(0);
+                                if self.db.set_tool_images(tool_id, &updated_list).is_ok() {
+                                    linked_imgs += updated_list.len().saturating_sub(prev_len);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.reload_all();
+                let img_note = if linked_imgs > 0 {
+                    format!(", {} image(s) linked", linked_imgs)
+                } else {
+                    String::new()
+                };
+                self.notify_ok(format!(
+                    "Imported {}: {} new tool(s), {} updated, {} new model(s), {} new work standard(s){}.",
+                    parsed.sheet_name,
+                    summary.tools_created,
+                    summary.tools_updated,
+                    summary.models_created,
+                    summary.work_standards_created,
+                    img_note
+                ));
+            }
+            Err(e) => self.notify_err(format!("Excel import failed: {}", e)),
+        }
+    }
+
+    pub fn export_filtered_tools_csv(&mut self) {
+        if self.filtered_tools.is_empty() {
+            self.notify_err("No filtered tools to export.");
+            return;
+        }
+        let date_tag = Local::now().format("%Y-%m-%d").to_string();
+        let default_name = format!("filtered_tools_{}.csv", date_tag);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Filtered Tools as CSV")
+            .add_filter("CSV (Comma delimited)", &["csv"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+
+        match excel_io::export_filtered_tools_csv(&path, &self.filtered_tools) {
+            Ok(()) => {
+                self.notify_ok(format!(
+                    "Exported {} tool(s) to {}",
+                    self.filtered_tools.len(),
+                    path.display()
+                ));
+            }
+            Err(e) => self.notify_err(format!("CSV export failed: {}", e)),
+        }
     }
 
     pub fn open_request_modal(
@@ -735,7 +910,7 @@ impl JigsToolsApp {
             new_tool_code: String::new(),
             new_tool_name: String::new(),
             workbench_id: workbench_id.or_else(|| self.workbenches.first().map(|w| w.id)),
-            work_standard_id: self.catalog_filter.work_standard_id,
+            work_standard_id: self.catalog_filter.work_standard.specific_id(),
             quantity: suggested_qty.unwrap_or(1).max(1),
             estimated_cost_str: est_cost,
             priority,
@@ -1116,6 +1291,7 @@ impl JigsToolsApp {
 
     fn render_shared_modals(&mut self, ctx: &egui::Context) {
         ui::catalog::render_tool_modal(self, ctx);
+        ui::catalog::render_import_modal(self, ctx);
         ui::requests::render_request_modal(self, ctx);
         ui::requests::render_receive_existing_modal(self, ctx);
         ui::dashboard::render_quick_restock_modal(self, ctx);

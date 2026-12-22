@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText};
 use crate::app::{
     AppTab, ConfirmDelete, JigsToolsApp, ModelModalState, WorkStandardModalState,
 };
-use crate::models::{format_cents, ProductModel, WorkStandard};
+use crate::models::{format_cents, ProductModel, WorkStandard, WorkStandardFilter};
 use crate::ui;
 
 enum StandardsAction {
@@ -424,7 +424,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             }
             StandardsAction::FilterCatalogByWs(ws_id) => {
                 app.catalog_filter = Default::default();
-                app.catalog_filter.work_standard_id = Some(ws_id);
+                app.catalog_filter.work_standard = WorkStandardFilter::Specific(ws_id);
                 app.active_tab = AppTab::Catalog;
                 app.reload_all();
             }

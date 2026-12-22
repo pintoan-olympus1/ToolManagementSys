@@ -20,10 +20,11 @@ fn ensure_sqlite_initialized() -> Result<()> {
     Ok(())
 }
 
+use crate::excel_io::{ImportSummary, ImportedToolRow};
 use crate::models::{
     DashboardStats, MovementType, ProductModel, RequestKind, RequestPriority, RequestStatus,
-    StockMovement, Tool, ToolCategory, ToolFilter, ToolInput, ToolRequest, ToolWorkStandardLink,
-    WorkStandard, Workbench, WorkbenchStockItem,
+    StockMovement, Tool, ToolCategory, ToolFilter, ToolInput, ToolModelLink, ToolRequest,
+    ToolWorkStandardLink, WorkStandard, WorkStandardFilter, Workbench, WorkbenchStockItem,
 };
 
 pub struct Database {
@@ -179,10 +180,17 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS tool_models (
+                tool_id  INTEGER NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+                model_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+                PRIMARY KEY (tool_id, model_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tools_code ON tools(code);
             CREATE INDEX IF NOT EXISTS idx_tools_central_qty ON tools(central_qty);
             CREATE INDEX IF NOT EXISTS idx_tws_ws ON tool_work_standards(work_standard_id);
             CREATE INDEX IF NOT EXISTS idx_mws_model ON model_work_standards(model_id);
+            CREATE INDEX IF NOT EXISTS idx_tool_models_model ON tool_models(model_id);
             CREATE INDEX IF NOT EXISTS idx_ws_stock_tool ON workbench_stock(tool_id);
             CREATE INDEX IF NOT EXISTS idx_movements_tool ON stock_movements(tool_id);
             CREATE INDEX IF NOT EXISTS idx_movements_created ON stock_movements(created_at DESC);
@@ -190,6 +198,24 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_tool_images_tool ON tool_images(tool_id, sort_order, id);
             ",
         )?;
+        // Non-destructive column migration for Excel import metadata fields on existing databases
+        {
+            let mut col_stmt = self.conn.prepare("PRAGMA table_info(tools)")?;
+            let existing_cols: std::collections::HashSet<String> = col_stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+            for col_name in ["process", "verification_status", "evidence_source"] {
+                if !existing_cols.contains(col_name) {
+                    self.conn.execute(
+                        &format!(
+                            "ALTER TABLE tools ADD COLUMN {} TEXT NOT NULL DEFAULT ''",
+                            col_name
+                        ),
+                        [],
+                    )?;
+                }
+            }
+        }
         // Migrate legacy single tools.image_path values into tool_images
         self.conn.execute(
             "INSERT INTO tool_images (tool_id, image_path, sort_order, created_at)
@@ -547,7 +573,8 @@ impl Database {
                 t.id, t.code, t.name, t.category, t.description, t.image_path,
                 t.unit_cost_cents, t.central_qty, t.central_location, t.min_central_qty,
                 COALESCE(SUM(wbs.quantity), 0) AS workbench_qty,
-                t.created_at, t.updated_at
+                t.created_at, t.updated_at,
+                t.process, t.verification_status, t.evidence_source
              FROM tools t
              LEFT JOIN workbench_stock wbs ON wbs.tool_id = t.id
              GROUP BY t.id
@@ -563,6 +590,9 @@ impl Database {
                     name: row.get(2)?,
                     category: ToolCategory::from_str(&category_str),
                     description: row.get(4)?,
+                    process: row.get(13)?,
+                    verification_status: row.get(14)?,
+                    evidence_source: row.get(15)?,
                     image_path: row.get(5)?,
                     image_paths: Vec::new(),
                     unit_cost_cents: row.get(6)?,
@@ -571,6 +601,7 @@ impl Database {
                     min_central_qty: row.get(9)?,
                     workbench_qty: row.get(10)?,
                     work_standards: Vec::new(),
+                    models: Vec::new(),
                     created_at: row.get(11)?,
                     updated_at: row.get(12)?,
                 })
@@ -608,6 +639,42 @@ impl Database {
             }
         }
 
+        // Attach linked models (union of direct tool_models + indirect tool_work_standards -> model_work_standards)
+        let mut model_stmt = self.conn.prepare(
+            "SELECT tm.tool_id, m.id, m.code, m.name
+             FROM tool_models tm
+             INNER JOIN models m ON m.id = tm.model_id
+             UNION
+             SELECT tws.tool_id, m.id, m.code, m.name
+             FROM tool_work_standards tws
+             INNER JOIN model_work_standards mws ON mws.work_standard_id = tws.work_standard_id
+             INNER JOIN models m ON m.id = mws.model_id
+             ORDER BY 3 ASC",
+        )?;
+        let model_rows = model_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ToolModelLink {
+                        model_id: row.get(1)?,
+                        model_code: row.get(2)?,
+                        model_name: row.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut model_map: HashMap<i64, Vec<ToolModelLink>> = HashMap::new();
+        for (tool_id, link) in model_rows {
+            model_map.entry(tool_id).or_default().push(link);
+        }
+        for tool in &mut tools {
+            if let Some(mut links) = model_map.remove(&tool.id) {
+                links.sort_by(|a, b| a.model_code.cmp(&b.model_code));
+                links.dedup_by_key(|m| m.model_id);
+                tool.models = links;
+            }
+        }
+
         // Attach ordered tool images
         let mut img_stmt = self.conn.prepare(
             "SELECT tool_id, image_path
@@ -632,22 +699,14 @@ impl Database {
             tool.image_path = tool.image_paths.first().cloned();
         }
 
-        // Load model -> work_standard mapping if model filter is active
-        let model_ws_ids: Option<Vec<i64>> = if let Some(model_id) = filter.model_id {
-            let mut mstmt = self.conn.prepare(
-                "SELECT work_standard_id FROM model_work_standards WHERE model_id = ?1",
-            )?;
-            let ids = mstmt
-                .query_map(params![model_id], |r| r.get::<_, i64>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(ids)
-        } else {
-            None
-        };
-
         let search_lower = filter.search.trim().to_lowercase();
 
         tools.retain(|t| {
+            if let Some(tid) = filter.tool_id {
+                if t.id != tid {
+                    return false;
+                }
+            }
             if let Some(ref cat) = filter.category {
                 if t.category.as_str() != cat {
                     return false;
@@ -656,28 +715,40 @@ impl Database {
             if filter.low_stock_only && t.alert_level().is_none() {
                 return false;
             }
-            if let Some(ws_id) = filter.work_standard_id {
-                if !t
-                    .work_standards
-                    .iter()
-                    .any(|link| link.work_standard_id == ws_id)
-                {
+            if let Some(model_id) = filter.model_id {
+                if !t.models.iter().any(|m| m.model_id == model_id) {
                     return false;
                 }
-            } else if let Some(ref allowed_ws) = model_ws_ids {
-                if !t
-                    .work_standards
-                    .iter()
-                    .any(|link| allowed_ws.contains(&link.work_standard_id))
-                {
-                    return false;
+            }
+            match filter.work_standard {
+                WorkStandardFilter::All => {}
+                WorkStandardFilter::Unassigned => {
+                    if !t.work_standards.is_empty() {
+                        return false;
+                    }
+                }
+                WorkStandardFilter::Specific(ws_id) => {
+                    if !t
+                        .work_standards
+                        .iter()
+                        .any(|link| link.work_standard_id == ws_id)
+                    {
+                        return false;
+                    }
                 }
             }
             if !search_lower.is_empty() {
                 let matches_text = t.code.to_lowercase().contains(&search_lower)
                     || t.name.to_lowercase().contains(&search_lower)
                     || t.description.to_lowercase().contains(&search_lower)
+                    || t.process.to_lowercase().contains(&search_lower)
+                    || t.verification_status.to_lowercase().contains(&search_lower)
+                    || t.evidence_source.to_lowercase().contains(&search_lower)
                     || t.central_location.to_lowercase().contains(&search_lower)
+                    || t.models.iter().any(|m| {
+                        m.model_code.to_lowercase().contains(&search_lower)
+                            || m.model_name.to_lowercase().contains(&search_lower)
+                    })
                     || t.work_standards.iter().any(|l| {
                         l.work_standard_code.to_lowercase().contains(&search_lower)
                             || l.work_standard_title.to_lowercase().contains(&search_lower)
@@ -738,14 +809,18 @@ impl Database {
             tx.execute(
                 "UPDATE tools
                  SET code = ?1, name = ?2, category = ?3, description = ?4,
-                     image_path = ?5, unit_cost_cents = ?6, central_qty = ?7,
-                     central_location = ?8, min_central_qty = ?9, updated_at = ?10
-                 WHERE id = ?11",
+                     process = ?5, verification_status = ?6, evidence_source = ?7,
+                     image_path = ?8, unit_cost_cents = ?9, central_qty = ?10,
+                     central_location = ?11, min_central_qty = ?12, updated_at = ?13
+                 WHERE id = ?14",
                 params![
                     code,
                     name,
                     input.category.as_str(),
                     input.description.trim(),
+                    input.process.trim(),
+                    input.verification_status.trim(),
+                    input.evidence_source.trim(),
                     primary_img,
                     input.unit_cost_cents,
                     input.central_qty,
@@ -779,14 +854,18 @@ impl Database {
         } else {
             tx.execute(
                 "INSERT INTO tools
-                    (code, name, category, description, image_path, unit_cost_cents,
-                     central_qty, central_location, min_central_qty, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    (code, name, category, description, process, verification_status, evidence_source,
+                     image_path, unit_cost_cents, central_qty, central_location, min_central_qty,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     code,
                     name,
                     input.category.as_str(),
                     input.description.trim(),
+                    input.process.trim(),
+                    input.verification_status.trim(),
+                    input.evidence_source.trim(),
                     primary_img,
                     input.unit_cost_cents,
                     input.central_qty,
@@ -844,8 +923,217 @@ impl Database {
             }
         }
 
+        tx.execute(
+            "DELETE FROM tool_models WHERE tool_id = ?1",
+            params![tool_id],
+        )?;
+        {
+            let mut ins_m = tx.prepare(
+                "INSERT OR IGNORE INTO tool_models (tool_id, model_id)
+                 VALUES (?1, ?2)",
+            )?;
+            for &model_id in &input.model_ids {
+                ins_m.execute(params![tool_id, model_id])?;
+            }
+        }
+
         tx.commit()?;
         Ok(tool_id)
+    }
+
+    /// Atomically imports parsed Excel tool rows, auto-creating missing Models & Work Standards,
+    /// upserting Tools (preserving existing stock, bin, unit cost, and images), and merging links.
+    pub fn import_tool_rows(&self, rows: &[ImportedToolRow]) -> Result<ImportSummary> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_timestamp();
+        let mut summary = ImportSummary::default();
+
+        // Preload existing models, work standards, and tools keyed by uppercase code
+        let mut model_by_code: HashMap<String, i64> = {
+            let mut s = tx.prepare("SELECT id, code FROM models")?;
+            let pairs = s
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            pairs
+                .into_iter()
+                .map(|(c, id)| (c.trim().to_ascii_uppercase(), id))
+                .collect()
+        };
+
+        let mut ws_by_code: HashMap<String, i64> = {
+            let mut s = tx.prepare("SELECT id, code FROM work_standards")?;
+            let pairs = s
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            pairs
+                .into_iter()
+                .map(|(c, id)| (c.trim().to_ascii_uppercase(), id))
+                .collect()
+        };
+
+        let mut tool_by_code: HashMap<String, i64> = {
+            let mut s = tx.prepare("SELECT id, code FROM tools")?;
+            let pairs = s
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            pairs
+                .into_iter()
+                .map(|(c, id)| (c.trim().to_ascii_uppercase(), id))
+                .collect()
+        };
+
+        for row in rows {
+            let code = row.code.trim();
+            if code.is_empty() {
+                continue;
+            }
+            let code_key = code.to_ascii_uppercase();
+            let name = if row.name.trim().is_empty() {
+                code
+            } else {
+                row.name.trim()
+            };
+
+            let tool_id = if let Some(&existing_id) = tool_by_code.get(&code_key) {
+                tx.execute(
+                    "UPDATE tools
+                     SET name = ?1,
+                         process = CASE WHEN ?2 != '' THEN ?2 ELSE process END,
+                         verification_status = CASE WHEN ?3 != '' THEN ?3 ELSE verification_status END,
+                         evidence_source = CASE WHEN ?4 != '' THEN ?4 ELSE evidence_source END,
+                         description = CASE WHEN ?5 != '' THEN ?5 ELSE description END,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        name,
+                        row.process.trim(),
+                        row.verification_status.trim(),
+                        row.evidence_source.trim(),
+                        row.description.trim(),
+                        now,
+                        existing_id
+                    ],
+                )?;
+                summary.tools_updated += 1;
+                existing_id
+            } else {
+                let central_qty = row.central_qty.unwrap_or(0).max(0);
+                let min_central_qty = row.min_central_qty.unwrap_or(1).max(0);
+                let unit_cost_cents = row.unit_cost_cents.unwrap_or(0).max(0);
+                let central_location = row.central_location.as_deref().unwrap_or("").trim();
+
+                tx.execute(
+                    "INSERT INTO tools
+                        (code, name, category, description, process, verification_status, evidence_source,
+                         image_path, unit_cost_cents, central_qty, central_location, min_central_qty,
+                         created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        code,
+                        name,
+                        row.category.as_str(),
+                        row.description.trim(),
+                        row.process.trim(),
+                        row.verification_status.trim(),
+                        row.evidence_source.trim(),
+                        unit_cost_cents,
+                        central_qty,
+                        central_location,
+                        min_central_qty,
+                        now,
+                        now
+                    ],
+                )?;
+                let new_id = tx.last_insert_rowid();
+                if central_qty > 0 {
+                    tx.execute(
+                        "INSERT INTO stock_movements
+                            (tool_id, movement_type, quantity, notes, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            new_id,
+                            MovementType::CentralRestock.as_db_str(),
+                            central_qty,
+                            "Initial stock via Excel import",
+                            now
+                        ],
+                    )?;
+                }
+                tool_by_code.insert(code_key, new_id);
+                summary.tools_created += 1;
+                new_id
+            };
+
+            // Resolve / auto-create Models
+            let mut resolved_model_ids = Vec::with_capacity(row.models.len());
+            for model_code_raw in &row.models {
+                let mc = model_code_raw.trim();
+                if mc.is_empty() {
+                    continue;
+                }
+                let mk = mc.to_ascii_uppercase();
+                let mid = if let Some(&id) = model_by_code.get(&mk) {
+                    id
+                } else {
+                    tx.execute(
+                        "INSERT INTO models (code, name, description, created_at)
+                         VALUES (?1, ?2, '', ?3)",
+                        params![mc, mc, now],
+                    )?;
+                    let new_mid = tx.last_insert_rowid();
+                    model_by_code.insert(mk, new_mid);
+                    summary.models_created += 1;
+                    new_mid
+                };
+                resolved_model_ids.push(mid);
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO tool_models (tool_id, model_id) VALUES (?1, ?2)",
+                    params![tool_id, mid],
+                )?;
+                summary.links_added += inserted;
+            }
+
+            // Resolve / auto-create Work Standards and link Tool <-> WS and Model <-> WS
+            for ws_code_raw in &row.work_standards {
+                let wsc = ws_code_raw.trim();
+                if wsc.is_empty() {
+                    continue;
+                }
+                let wsk = wsc.to_ascii_uppercase();
+                let ws_id = if let Some(&id) = ws_by_code.get(&wsk) {
+                    id
+                } else {
+                    tx.execute(
+                        "INSERT INTO work_standards (code, title, description, created_at)
+                         VALUES (?1, ?2, '', ?3)",
+                        params![wsc, wsc, now],
+                    )?;
+                    let new_ws_id = tx.last_insert_rowid();
+                    ws_by_code.insert(wsk, new_ws_id);
+                    summary.work_standards_created += 1;
+                    new_ws_id
+                };
+
+                let ins_tws = tx.execute(
+                    "INSERT OR IGNORE INTO tool_work_standards (tool_id, work_standard_id, required_qty)
+                     VALUES (?1, ?2, 1)",
+                    params![tool_id, ws_id],
+                )?;
+                summary.links_added += ins_tws;
+
+                for &mid in &resolved_model_ids {
+                    let ins_mws = tx.execute(
+                        "INSERT OR IGNORE INTO model_work_standards (model_id, work_standard_id)
+                         VALUES (?1, ?2)",
+                        params![mid, ws_id],
+                    )?;
+                    summary.links_added += ins_mws;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(summary)
     }
 
     pub fn get_tool_images(&self, tool_id: i64) -> Result<Vec<String>> {
@@ -1756,14 +2044,18 @@ impl Database {
         let primary_img = effective_images.first().cloned();
         tx.execute(
             "INSERT INTO tools
-                (code, name, category, description, image_path, unit_cost_cents,
-                 central_qty, central_location, min_central_qty, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                (code, name, category, description, process, verification_status, evidence_source,
+                 image_path, unit_cost_cents, central_qty, central_location, min_central_qty,
+                 created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 code,
                 name,
                 new_tool.category.as_str(),
                 new_tool.description.trim(),
+                new_tool.process.trim(),
+                new_tool.verification_status.trim(),
+                new_tool.evidence_source.trim(),
                 primary_img,
                 new_tool.unit_cost_cents,
                 new_tool.central_qty,
@@ -1793,6 +2085,15 @@ impl Database {
             )?;
             for &(ws_id, req_qty) in &new_tool.work_standard_links {
                 ins.execute(params![new_tool_id, ws_id, req_qty.max(1)])?;
+            }
+        }
+
+        {
+            let mut ins_m = tx.prepare(
+                "INSERT OR IGNORE INTO tool_models (tool_id, model_id) VALUES (?1, ?2)",
+            )?;
+            for &model_id in &new_tool.model_ids {
+                ins_m.execute(params![new_tool_id, model_id])?;
             }
         }
 
@@ -1978,6 +2279,9 @@ impl Database {
             name: "Optical Alignment Jig".into(),
             category: ToolCategory::Jig,
             description: "Precision anodized aluminum jig for distal lens alignment.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 42500,
@@ -1985,6 +2289,7 @@ impl Database {
             central_location: "Rack A-01".into(),
             min_central_qty: 2,
             work_standard_links: vec![(ws1, 1), (ws3, 1)],
+            model_ids: Vec::new(),
         })?;
 
         let t2 = self.save_tool(&ToolInput {
@@ -1993,6 +2298,9 @@ impl Database {
             name: "Micro Torque Driver 0.4 Nm".into(),
             category: ToolCategory::TorqueTool,
             description: "Calibrated preset torque driver for housing fasteners.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 18500,
@@ -2000,6 +2308,7 @@ impl Database {
             central_location: "Cabinet B-02".into(),
             min_central_qty: 2,
             work_standard_links: vec![(ws2, 1), (ws1, 1)],
+            model_ids: Vec::new(),
         })?;
 
         let t3 = self.save_tool(&ToolInput {
@@ -2008,6 +2317,9 @@ impl Database {
             name: "Soft-Jaw Holding Fixture".into(),
             category: ToolCategory::Fixture,
             description: "Delrin-lined vise fixture used across all 3 standards.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 11200,
@@ -2015,6 +2327,7 @@ impl Database {
             central_location: "Rack A-03".into(),
             min_central_qty: 2, // Low stock!
             work_standard_links: vec![(ws1, 1), (ws2, 1), (ws3, 1)],
+            model_ids: Vec::new(),
         })?;
 
         let t4 = self.save_tool(&ToolInput {
@@ -2023,6 +2336,9 @@ impl Database {
             name: "Collimator Focus Gauge".into(),
             category: ToolCategory::Gauge,
             description: "Go/No-Go optical focus verification gauge.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 64000,
@@ -2030,6 +2346,7 @@ impl Database {
             central_location: "Safe C-01".into(),
             min_central_qty: 2, // Low stock!
             work_standard_links: vec![(ws3, 1)],
+            model_ids: Vec::new(),
         })?;
 
         let t5 = self.save_tool(&ToolInput {
@@ -2038,6 +2355,9 @@ impl Database {
             name: "0.9mm Precision Hex Bit (Pack)".into(),
             category: ToolCategory::Consumable,
             description: "Hardened S2 steel driver bit for micro-fasteners.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 1450,
@@ -2045,6 +2365,7 @@ impl Database {
             central_location: "Drawer D-11".into(),
             min_central_qty: 5,
             work_standard_links: vec![(ws2, 2)],
+            model_ids: Vec::new(),
         })?;
 
         let t6 = self.save_tool(&ToolInput {
@@ -2053,6 +2374,9 @@ impl Database {
             name: "ESD Ceramic Tip Tweezers".into(),
             category: ToolCategory::HandTool,
             description: "Non-magnetic ESD-safe tweezers for delicate ribbon placement.".into(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 3200,
@@ -2060,6 +2384,7 @@ impl Database {
             central_location: "Drawer D-02".into(),
             min_central_qty: 3,
             work_standard_links: vec![(ws1, 1), (ws2, 1)],
+            model_ids: Vec::new(),
         })?;
 
         // Deploy initial stock to workbenches
@@ -2115,6 +2440,9 @@ mod tests {
             name: "Shared Fixture".into(),
             category: ToolCategory::Fixture,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 5000,
@@ -2122,6 +2450,7 @@ mod tests {
             central_location: "A-1".into(),
             min_central_qty: 1,
             work_standard_links: vec![(ws1, 1), (ws2, 1), (ws3, 2)],
+            model_ids: Vec::new(),
         })?;
 
         db.save_tool(&ToolInput {
@@ -2130,6 +2459,9 @@ mod tests {
             name: "Scope Gauge".into(),
             category: ToolCategory::Gauge,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 12000,
@@ -2137,11 +2469,12 @@ mod tests {
             central_location: "C-1".into(),
             min_central_qty: 1,
             work_standard_links: vec![(ws3, 1)],
+            model_ids: Vec::new(),
         })?;
 
         // Filter by WS-1 -> only T-SHARED
         let res_ws1 = db.list_tools(&ToolFilter {
-            work_standard_id: Some(ws1),
+            work_standard: WorkStandardFilter::Specific(ws1),
             ..Default::default()
         })?;
         assert_eq!(res_ws1.len(), 1);
@@ -2149,7 +2482,7 @@ mod tests {
 
         // Filter by WS-3 -> both T-SHARED and T-ONLY-WS3
         let res_ws3 = db.list_tools(&ToolFilter {
-            work_standard_id: Some(ws3),
+            work_standard: WorkStandardFilter::Specific(ws3),
             ..Default::default()
         })?;
         assert_eq!(res_ws3.len(), 2);
@@ -2188,6 +2521,9 @@ mod tests {
             name: "Main Jig".into(),
             category: ToolCategory::Jig,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 10000, // $100.00
@@ -2195,6 +2531,7 @@ mod tests {
             central_location: "R-1".into(),
             min_central_qty: 2,
             work_standard_links: vec![],
+            model_ids: Vec::new(),
         })?;
 
         // Move 3 from Central to WB-01
@@ -2246,6 +2583,9 @@ mod tests {
             name: "Torque Wrench".into(),
             category: ToolCategory::TorqueTool,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: Vec::new(),
             unit_cost_cents: 8000,
@@ -2253,6 +2593,7 @@ mod tests {
             central_location: "C-1".into(),
             min_central_qty: 2,
             work_standard_links: vec![],
+            model_ids: Vec::new(),
         })?;
 
         // Request 3 internally when central only has 1 -> fulfill should fail
@@ -2305,13 +2646,17 @@ mod tests {
                 name: "New Depth Gauge".into(),
                 category: ToolCategory::Gauge,
                 description: "Digital depth gauge".into(),
+                process: String::new(),
+                verification_status: String::new(),
+                evidence_source: String::new(),
                 image_path: None,
-            image_paths: Vec::new(),
+                image_paths: Vec::new(),
                 unit_cost_cents: 9500,
                 central_qty: 2,
                 central_location: "Shelf E-01".into(),
                 min_central_qty: 1,
                 work_standard_links: vec![],
+                model_ids: Vec::new(),
             },
             "Arrived",
         )?;
@@ -2399,6 +2744,9 @@ mod tests {
             name: "Multi Image Jig".into(),
             category: ToolCategory::Jig,
             description: String::new(),
+            process: String::new(),
+            verification_status: String::new(),
+            evidence_source: String::new(),
             image_path: None,
             image_paths: vec![
                 "JIG-M1_01.png".into(),
@@ -2410,6 +2758,7 @@ mod tests {
             central_location: "R-1".into(),
             min_central_qty: 1,
             work_standard_links: vec![],
+            model_ids: Vec::new(),
         })?;
         let fetched = db.get_tool(tid)?.unwrap();
         assert_eq!(
@@ -2426,6 +2775,111 @@ mod tests {
         );
         let after = db.get_tool(tid)?.unwrap();
         assert_eq!(after.image_path.as_deref(), Some("JIG-M1_03.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_tool_rows_upsert_and_filters() -> Result<()> {
+        let db = Database::open_in_memory()?;
+
+        let rows = vec![
+            ImportedToolRow {
+                code: "JA3943".into(),
+                name: "Holder nut clamping BF2 JIG".into(),
+                category: ToolCategory::Jig,
+                work_standards: vec![],
+                models: vec!["ENF-V2".into(), "ENF-VQ".into()],
+                process: "Repair / assembly".into(),
+                verification_status: "Work standard unassigned".into(),
+                evidence_source: "SM_ENF (pp. 48)".into(),
+                description: String::new(),
+                central_qty: None,
+                central_location: None,
+                min_central_qty: None,
+                unit_cost_cents: None,
+            },
+            ImportedToolRow {
+                code: "JB2592".into(),
+                name: "Lead wire holder".into(),
+                category: ToolCategory::Fixture,
+                work_standards: vec!["AFP20001".into()],
+                models: vec!["BF-1TH190".into(), "ENF-V2".into()],
+                process: "Repair / assembly".into(),
+                verification_status: "Procedure association".into(),
+                evidence_source: "SM_BF-190".into(),
+                description: String::new(),
+                central_qty: Some(3),
+                central_location: Some("R-02".into()),
+                min_central_qty: Some(1),
+                unit_cost_cents: Some(5000),
+            },
+        ];
+
+        let summary = db.import_tool_rows(&rows)?;
+        assert_eq!(summary.tools_created, 2);
+        assert_eq!(summary.tools_updated, 0);
+        assert_eq!(summary.models_created, 3);
+        assert_eq!(summary.work_standards_created, 1);
+
+        let models = db.list_models()?;
+        let enf_v2_id = models.iter().find(|m| m.code == "ENF-V2").unwrap().id;
+        let bf_id = models.iter().find(|m| m.code == "BF-1TH190").unwrap().id;
+        let ws_list = db.list_work_standards()?;
+        let afp_id = ws_list.iter().find(|w| w.code == "AFP20001").unwrap().id;
+
+        // Filter by Model ENF-V2 returns BOTH JA3943 (unassigned WS!) and JB2592
+        let by_enf = db.list_tools(&ToolFilter {
+            model_id: Some(enf_v2_id),
+            ..Default::default()
+        })?;
+        assert_eq!(by_enf.len(), 2);
+
+        // Filter by Model BF-1TH190 returns only JB2592
+        let by_bf = db.list_tools(&ToolFilter {
+            model_id: Some(bf_id),
+            ..Default::default()
+        })?;
+        assert_eq!(by_bf.len(), 1);
+        assert_eq!(by_bf[0].code, "JB2592");
+
+        // Filter by Work Standard = Unassigned returns only JA3943
+        let unassigned = db.list_tools(&ToolFilter {
+            work_standard: WorkStandardFilter::Unassigned,
+            ..Default::default()
+        })?;
+        assert_eq!(unassigned.len(), 1);
+        assert_eq!(unassigned[0].code, "JA3943");
+
+        // Filter by Work Standard = AFP20001 returns only JB2592
+        let by_ws = db.list_tools(&ToolFilter {
+            work_standard: WorkStandardFilter::Specific(afp_id),
+            ..Default::default()
+        })?;
+        assert_eq!(by_ws.len(), 1);
+        assert_eq!(by_ws[0].code, "JB2592");
+
+        // Filter by specific Jig / Tool ID
+        let ja_id = unassigned[0].id;
+        let by_jig = db.list_tools(&ToolFilter {
+            tool_id: Some(ja_id),
+            ..Default::default()
+        })?;
+        assert_eq!(by_jig.len(), 1);
+        assert_eq!(by_jig[0].code, "JA3943");
+
+        // Re-import preserves stock & unit cost on existing tool while merging new model
+        let mut updated_rows = rows.clone();
+        updated_rows[1].models.push("CYF-VH".into());
+        updated_rows[1].central_qty = Some(99);
+        let summary2 = db.import_tool_rows(&updated_rows)?;
+        assert_eq!(summary2.tools_created, 0);
+        assert_eq!(summary2.tools_updated, 2);
+        assert_eq!(summary2.models_created, 1);
+
+        let jb_after = db.get_tool(by_bf[0].id)?.unwrap();
+        assert_eq!(jb_after.central_qty, 3);
+        assert_eq!(jb_after.unit_cost_cents, 5000);
+        assert_eq!(jb_after.models.len(), 3);
         Ok(())
     }
 }

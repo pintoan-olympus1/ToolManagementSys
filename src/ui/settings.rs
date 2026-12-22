@@ -329,7 +329,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             do_check_update = true;
                         }
                         if ui::compact_button(ui, "GitHub Releases").clicked() {
-                            let _ = webbrowser::open(updater::GITHUB_RELEASES_WEB_URL);
+                            open_external_url(updater::GITHUB_RELEASES_WEB_URL);
                         }
                     });
 
@@ -451,7 +451,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                         do_download_release = Some(info.clone());
                                     }
                                     if ui::compact_button(ui, "Release Notes").clicked() {
-                                        let _ = webbrowser::open(&info.html_url);
+                                        open_external_url(&info.html_url);
                                     }
                                 });
                             });
@@ -665,5 +665,20 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             }
             Err(e) => app.notify_err(e),
         }
+    }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
