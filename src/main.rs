@@ -6,6 +6,7 @@ mod excel_io;
 mod image_store;
 mod label_printer;
 mod models;
+mod qr;
 mod ui;
 mod updater;
 

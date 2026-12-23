@@ -1,6 +1,6 @@
 [package]
 name = "jigs-and-tools"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 repository = "https://github.com/pintoan-olympus1/ToolManagementSys"
 
@@ -31,6 +31,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
+    "Win32_System_Memory",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",
 ] }

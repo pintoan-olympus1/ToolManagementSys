@@ -34,20 +34,44 @@ pub fn trigger_local_print(app: &mut JigsToolsApp) {
         let _ = app.db.set_setting("label_last_technician", &tech);
     }
 
+    let preferred = match app.label_tab {
+        LabelTab::JigLabel => app.printer_name_jig.as_deref(),
+        LabelTab::ReturnLabel | LabelTab::TextOnly => app.printer_name_return.as_deref(),
+    };
+
     match print_label_native_dialog(
         app.label_tab,
         &app.return_label,
         &app.return_label_font,
+        &app.jig_label,
         &app.text_only_label,
+        preferred,
     ) {
-        Ok(PrintOutcome::SentToPrinter { copies }) => {
+        Ok(PrintOutcome::SentToPrinter {
+            copies,
+            printer_name,
+        }) => {
+            // Remember the chosen printer separately for Jig (P-Touch Cube) vs Return/Text (Zebra)
+            if let Some(pname) = printer_name {
+                match app.label_tab {
+                    LabelTab::JigLabel => app.set_printer_name_jig(Some(pname)),
+                    LabelTab::ReturnLabel | LabelTab::TextOnly => {
+                        app.set_printer_name_return(Some(pname))
+                    }
+                }
+            }
+            let size_lbl = if app.label_tab == LabelTab::JigLabel {
+                "35x18mm"
+            } else {
+                "80x30mm"
+            };
             if copies > 1 {
                 app.notify_ok(format!(
-                    "Sent {} copies to Windows printer (80x30mm).",
-                    copies
+                    "Sent {} copies to Windows printer ({}).",
+                    copies, size_lbl
                 ));
             } else {
-                app.notify_ok("Label sent to Windows printer (80x30mm).");
+                app.notify_ok(format!("Label sent to Windows printer ({}).", size_lbl));
             }
         }
         Ok(PrintOutcome::Cancelled) => {}
@@ -136,6 +160,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (LabelTab::ReturnLabel, "Return Label"),
+                    (LabelTab::JigLabel, "Jig Label"),
                     (LabelTab::TextOnly, "Text Only"),
                 ] {
                     let selected = app.label_tab == tab;
@@ -188,6 +213,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             egui::Layout::top_down(egui::Align::Min),
             |ui| match app.label_tab {
                 LabelTab::ReturnLabel => render_return_preview_card(app, ui, avail_h),
+                LabelTab::JigLabel => render_jig_label_preview_card(app, ui, avail_h),
                 LabelTab::TextOnly => render_text_only_preview_card(app, ui, avail_h),
             },
         );
@@ -199,6 +225,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             egui::Layout::top_down(egui::Align::Min),
             |ui| match app.label_tab {
                 LabelTab::ReturnLabel => render_quick_reasons_card(app, ui, avail_h),
+                LabelTab::JigLabel => render_jig_label_controls_card(app, ui, avail_h),
                 LabelTab::TextOnly => render_text_only_controls_card(app, ui, avail_h),
             },
         );
@@ -963,6 +990,11 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let p = ui::palette(ui);
 
+            let zoom_choices: &[(f32, &str)] = if app.label_tab == LabelTab::JigLabel {
+                &[(1.0_f32, "100%"), (1.5_f32, "150%"), (2.0_f32, "200%"), (2.5_f32, "250%")]
+            } else {
+                &[(1.0_f32, "100%"), (1.25_f32, "125%"), (1.5_f32, "150%")]
+            };
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Zoom:")
@@ -970,15 +1002,25 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         .strong()
                         .color(p.text_primary),
                 );
-                for (val, label) in [(1.0_f32, "100%"), (1.25_f32, "125%"), (1.5_f32, "150%")] {
+                for &(val, label) in zoom_choices {
                     let sel = (app.print_preview_zoom - val).abs() < 0.05;
                     if ui.selectable_label(sel, label).clicked() {
                         app.print_preview_zoom = val;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let printer_hint = match app.label_tab {
+                        LabelTab::JigLabel => app
+                            .printer_name_jig
+                            .as_deref()
+                            .unwrap_or("Not set (pick P-Touch Cube on Print)"),
+                        _ => app
+                            .printer_name_return
+                            .as_deref()
+                            .unwrap_or("Default / pick on Print"),
+                    };
                     ui.label(
-                        RichText::new("No outer box border • Actual printer output")
+                        RichText::new(format!("Printer: {} • No outer border", printer_hint))
                             .size(12.5)
                             .color(p.text_secondary),
                     );
@@ -987,9 +1029,14 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
 
             ui.add_space(8.0);
 
-            let zoom = app.print_preview_zoom.clamp(0.8, 1.8);
-            let label_w = 480.0 * zoom;
-            let label_h = 180.0 * zoom;
+            let (base_w, base_h, max_zoom) = if app.label_tab == LabelTab::JigLabel {
+                (280.0_f32, 144.0_f32, 2.5_f32)
+            } else {
+                (480.0_f32, 180.0_f32, 1.8_f32)
+            };
+            let zoom = app.print_preview_zoom.clamp(0.8, max_zoom);
+            let label_w = base_w * zoom;
+            let label_h = base_h * zoom;
 
             // Desk stage so white borderless sticker edges are easy to inspect
             egui::Frame::new()
@@ -1006,7 +1053,7 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                     // Subtle paper shadow (not printed)
                     let shadow = paper.translate(egui::vec2(3.0, 4.0));
                     painter.rect_filled(shadow, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 45));
-                    // Pure white borderless 80x30mm sticker
+                    // Pure white borderless sticker
                     painter.rect_filled(paper, 0.0, Color32::WHITE);
 
                     match app.label_tab {
@@ -1018,6 +1065,9 @@ pub fn render_print_preview_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                                 &app.return_label,
                                 &app.return_label_font,
                             );
+                        }
+                        LabelTab::JigLabel => {
+                            draw_jig_label_exact_preview(&painter, paper, &app.jig_label);
                         }
                         LabelTab::TextOnly => {
                             draw_text_only_exact_preview(&painter, paper, zoom, &app.text_only_label);
@@ -1159,6 +1209,386 @@ fn draw_return_label_exact_preview(
         Color32::BLACK,
     );
     painter.line_segment([egui::pos2(left, y4), egui::pos2(right, y4)], line_stroke);
+}
+
+fn render_jig_label_preview_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h: f32) {
+    let p = ui::palette(ui);
+
+    ui::card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height((avail_h - 12.0).max(380.0));
+
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            ui.label(
+                ui::strong_text("JIG LABEL PREVIEW (35X18MM — HORIZONTAL)")
+                    .size(13.5)
+                    .color(p.text_secondary),
+            );
+            ui.label(
+                RichText::new("QR code encodes the tool reference • Outer box border is not printed")
+                    .size(13.0)
+                    .color(p.text_secondary),
+            );
+            ui.add_space(18.0);
+        });
+
+        // Centered horizontal 35x18mm sticker preview (exact 35:18 aspect ratio)
+        let label_w = 490.0_f32.min((ui.available_width() - 32.0).max(320.0));
+        let label_h = label_w * (18.0 / 35.0);
+        let side_pad = ((ui.available_width() - label_w) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            if side_pad > 0.0 {
+                ui.add_space(side_pad);
+            }
+            let (paper, _) =
+                ui.allocate_exact_size(egui::vec2(label_w, label_h), egui::Sense::hover());
+            let painter = ui.painter_at(paper);
+            painter.rect_filled(paper, 0.0, Color32::WHITE);
+            draw_jig_label_exact_preview(&painter, paper, &app.jig_label);
+            // Editor guide border only (never printed)
+            painter.rect_stroke(
+                paper,
+                0.0,
+                Stroke::new(1.5_f32, Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
+        });
+
+        ui.add_space(18.0);
+
+        // Compact P-Touch Cube & Typography Settings Card
+        let mut settings_changed = false;
+        ui::subcard_frame(ui, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    ui::strong_text("JIG LABEL & P-TOUCH CUBE SETTINGS")
+                        .size(13.0)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let printer_label = app
+                        .printer_name_jig
+                        .as_deref()
+                        .unwrap_or("Not configured — pick in Settings or Print");
+                    ui.label(
+                        RichText::new(format!("Printer: {}", printer_label))
+                            .size(12.5)
+                            .color(p.accent_text)
+                            .strong(),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Font:").strong().color(p.text_primary));
+                egui::ComboBox::from_id_salt("jig_font_family")
+                    .selected_text(app.jig_label.font_family.label())
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for ff in LabelFontFamily::ALL {
+                            if ui
+                                .selectable_value(&mut app.jig_label.font_family, *ff, ff.label())
+                                .clicked()
+                            {
+                                settings_changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Weight:").strong().color(p.text_primary));
+                egui::ComboBox::from_id_salt("jig_font_weight")
+                    .selected_text(app.jig_label.weight.label())
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for w in LabelFontWeight::ALL {
+                            if ui
+                                .selectable_value(&mut app.jig_label.weight, *w, w.label())
+                                .clicked()
+                            {
+                                settings_changed = true;
+                            }
+                        }
+                    });
+
+                let mut scale_pct = (app.jig_label.size_scale * 100.0).round() as i32;
+                ui.label(RichText::new("Scale:").strong().color(p.text_primary));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut scale_pct, 80..=130)
+                            .suffix("%")
+                            .step_by(5.0),
+                    )
+                    .changed()
+                {
+                    app.jig_label.size_scale = (scale_pct as f32 / 100.0).clamp(0.80, 1.30);
+                    settings_changed = true;
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut app.jig_label.show_qr, "Show QR Code")
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                ui.add_space(10.0);
+                if ui
+                    .checkbox(
+                        &mut app.jig_label.rotate_90,
+                        "Rotate 90° on Print (vertical 18mm P-Touch Cube tape)",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+            });
+        });
+
+        if settings_changed {
+            app.save_jig_label_settings();
+        }
+    });
+}
+
+fn render_jig_label_controls_card(app: &mut JigsToolsApp, ui: &mut egui::Ui, avail_h: f32) {
+    let p = ui::palette(ui);
+    let mut print_now = false;
+
+    ui::card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height((avail_h - 12.0).max(380.0));
+
+        ui.horizontal(|ui| {
+            ui.label(
+                ui::strong_text("JIG LABEL CONTENT")
+                    .size(14.5)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::compact_button(ui, "Reset").clicked() {
+                    app.jig_label.code.clear();
+                    app.jig_label.name.clear();
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        ui.label(
+            RichText::new("Tool / Jig Reference (printed & encoded in QR):")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut app.jig_label.code)
+                .hint_text("e.g. JC4081")
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(6.0);
+
+        ui.label(
+            RichText::new("Tool / Jig Name (top line):")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut app.jig_label.name)
+                .hint_text("e.g. Spirale / Coil Pipe")
+                .desired_width(ui.available_width()),
+        );
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label(
+            ui::strong_text("SEARCH REFERENCE IN DATABASE")
+                .size(13.5)
+                .color(p.text_primary),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut app.jig_catalog_search)
+                .hint_text("Search code or name (e.g. JA3943, JC4081)...")
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(6.0);
+
+        let q = app.jig_catalog_search.trim().to_ascii_lowercase();
+        let matches: Vec<(String, String)> = app
+            .all_tools
+            .iter()
+            .filter(|t| {
+                q.is_empty()
+                    || t.code.to_ascii_lowercase().contains(&q)
+                    || t.name.to_ascii_lowercase().contains(&q)
+            })
+            .map(|t| (t.code.clone(), t.name.clone()))
+            .collect();
+
+        let list_h = (ui.available_height() - 16.0).max(150.0);
+        if matches.is_empty() {
+            ui.label(
+                RichText::new("No matching tool references found in database.")
+                    .size(13.0)
+                    .color(p.text_secondary),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("jig_db_search_scroll")
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    for (code, name) in matches {
+                        let is_selected = app.jig_label.code.trim().eq_ignore_ascii_case(&code);
+                        ui::subcard_frame(ui, is_selected).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        ui::strong_text(&code)
+                                            .size(13.5)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(&name)
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui::primary_compact_button(ui, "Print").clicked() {
+                                            app.jig_label.code = code.clone();
+                                            app.jig_label.name = name.clone();
+                                            print_now = true;
+                                        }
+                                        if ui::compact_button(ui, "Load").clicked() {
+                                            app.jig_label.code = code.clone();
+                                            app.jig_label.name = name.clone();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+    });
+
+    if print_now {
+        trigger_local_print(app);
+    }
+}
+
+fn draw_jig_label_exact_preview(
+    painter: &egui::Painter,
+    paper: egui::Rect,
+    jig: &crate::label_printer::JigLabelState,
+) {
+    let pad_x = (paper.width() * 1.6) / 35.0;
+    let pad_top = (paper.height() * 1.0) / 18.0;
+    let pad_bot = (paper.height() * 1.2) / 18.0;
+
+    let left = paper.left() + pad_x;
+    let right = paper.right() - pad_x;
+    let top = paper.top() + pad_top;
+    let bottom = paper.bottom() - pad_bot;
+    let inner_w = (right - left).max(10.0);
+    let inner_h = (bottom - top).max(10.0);
+
+    let name_bottom = top + inner_h * 0.32;
+    let bottom_top = name_bottom + (paper.height() * 0.6) / 18.0;
+    let bottom_h = (bottom - bottom_top).max(10.0);
+
+    let fam = resolve_preview_egui_family(jig.font_family, jig.weight, true);
+    let scale = jig.size_scale.clamp(0.80, 1.30);
+
+    // 1. Top row: full-width Tool / Jig Name (auto-shrink to fit horizontally)
+    let name_text = jig.name.trim();
+    if !name_text.is_empty() {
+        let mut px = (paper.height() * 0.25 * scale).clamp(10.0, name_bottom - top + 2.0);
+        let galley = loop {
+            let g = painter.layout_no_wrap(
+                name_text.to_string(),
+                FontId::new(px, fam.clone()),
+                Color32::BLACK,
+            );
+            if g.size().x <= inner_w || px <= 9.0 {
+                break g;
+            }
+            px -= 1.0;
+        };
+        let gx = left + (inner_w - galley.size().x).max(0.0) * 0.5;
+        let gy = top + (name_bottom - top - galley.size().y) * 0.5;
+        painter.galley(egui::pos2(gx, gy), galley, Color32::BLACK);
+    }
+
+    // 2. Bottom-left: crisp vector QR code encoding the tool reference
+    let code_text = jig.code.trim();
+    let mut code_left = left;
+    if jig.show_qr && !code_text.is_empty() {
+        if let Ok(qr) = crate::qr::encode_qr(code_text) {
+            let qr_box = bottom_h.min(inner_w * 0.42).max(21.0);
+            let module_sz = qr_box / qr.size as f32;
+            let qr_draw_sz = module_sz * qr.size as f32;
+            let qr_x = left;
+            let qr_y = bottom_top + (bottom_h - qr_draw_sz) * 0.5;
+
+            for my in 0..qr.size {
+                for mx in 0..qr.size {
+                    if qr.get(mx, my) {
+                        let min = egui::pos2(
+                            qr_x + mx as f32 * module_sz,
+                            qr_y + my as f32 * module_sz,
+                        );
+                        let max = egui::pos2(
+                            qr_x + (mx + 1) as f32 * module_sz,
+                            qr_y + (my + 1) as f32 * module_sz,
+                        );
+                        painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, Color32::BLACK);
+                    }
+                }
+            }
+            code_left = qr_x + qr_draw_sz + (paper.width() * 1.5) / 35.0;
+        }
+    }
+
+    // 3. Bottom-right: large bold Jig Code / Reference
+    if !code_text.is_empty() {
+        let avail_w = (right - code_left).max(10.0);
+        let mut px = (bottom_h * 0.70 * scale).clamp(12.0, bottom_h * 0.92);
+        let code_fam = if jig.weight == LabelFontWeight::Normal {
+            ui::bold_family()
+        } else {
+            fam
+        };
+        let galley = loop {
+            let g = painter.layout_no_wrap(
+                code_text.to_string(),
+                FontId::new(px, code_fam.clone()),
+                Color32::BLACK,
+            );
+            if g.size().x <= avail_w || px <= 10.0 {
+                break g;
+            }
+            px -= 1.0;
+        };
+        let gx = if jig.show_qr {
+            code_left
+        } else {
+            left + (inner_w - galley.size().x).max(0.0) * 0.5
+        };
+        let gy = bottom_top + (bottom_h - galley.size().y) * 0.5;
+        painter.galley(egui::pos2(gx, gy), galley, Color32::BLACK);
+    }
 }
 
 fn draw_text_only_exact_preview(

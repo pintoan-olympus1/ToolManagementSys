@@ -10,8 +10,8 @@ use crate::db::Database;
 use crate::excel_io::{self, ParsedToolImport};
 use crate::image_store::ImageStore;
 use crate::label_printer::{
-    LabelFontFamily, LabelFontWeight, LabelLineThickness, LabelTab, ReturnLabelFontSettings,
-    ReturnLabelState, TextOnlyLabelState,
+    list_installed_windows_printers, JigLabelState, LabelFontFamily, LabelFontWeight,
+    LabelLineThickness, LabelTab, ReturnLabelFontSettings, ReturnLabelState, TextOnlyLabelState,
 };
 use crate::models::{
     cents_to_editable_string, DashboardStats, MovementType, ProductModel, RequestKind,
@@ -226,7 +226,13 @@ pub struct JigsToolsApp {
     pub label_tab: LabelTab,
     pub return_label: ReturnLabelState,
     pub return_label_font: ReturnLabelFontSettings,
+    pub jig_label: JigLabelState,
     pub text_only_label: TextOnlyLabelState,
+    pub printer_name_return: Option<String>,
+    pub printer_name_jig: Option<String>,
+    pub installed_printers: Vec<String>,
+    pub printers_loaded: bool,
+    pub jig_catalog_search: String,
     pub quick_reasons: Vec<(i64, String)>,
     pub new_quick_reason_input: String,
     pub manage_quick_reasons: bool,
@@ -322,6 +328,36 @@ impl JigsToolsApp {
         if let Ok(Some(v)) = db.get_setting("label_zebra_boost") {
             return_label_font.zebra_boost = v != "false";
         }
+        let mut jig_label = JigLabelState::default();
+        if let Ok(Some(v)) = db.get_setting("jig_label_font_family") {
+            jig_label.font_family = LabelFontFamily::from_str(&v);
+        }
+        if let Ok(Some(v)) = db.get_setting("jig_label_font_weight") {
+            jig_label.weight = LabelFontWeight::from_str(&v);
+        }
+        if let Ok(Some(v)) = db.get_setting("jig_label_font_scale") {
+            if let Ok(parsed) = v.parse::<f32>() {
+                jig_label.size_scale = parsed.clamp(0.80, 1.30);
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("jig_label_rotate_90") {
+            jig_label.rotate_90 = v == "true";
+        }
+        if let Ok(Some(v)) = db.get_setting("jig_label_show_qr") {
+            jig_label.show_qr = v != "false";
+        }
+        let printer_name_return = db
+            .get_setting("printer_name_return")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let printer_name_jig = db
+            .get_setting("printer_name_jig")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let updater_github_token = db
             .get_setting("updater_github_token")
             .ok()
@@ -364,7 +400,13 @@ impl JigsToolsApp {
             label_tab: LabelTab::ReturnLabel,
             return_label,
             return_label_font,
+            jig_label,
             text_only_label: TextOnlyLabelState::default(),
+            printer_name_return,
+            printer_name_jig,
+            installed_printers: Vec::new(),
+            printers_loaded: false,
+            jig_catalog_search: String::new(),
             quick_reasons: Vec::new(),
             new_quick_reason_input: String::new(),
             manage_quick_reasons: false,
@@ -406,6 +448,56 @@ impl JigsToolsApp {
         };
         app.reload_all();
         app
+    }
+
+    pub fn refresh_installed_printers(&mut self) {
+        self.installed_printers = list_installed_windows_printers();
+        self.printers_loaded = true;
+    }
+
+    pub fn set_printer_name_return(&mut self, name: Option<String>) {
+        let cleaned = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.printer_name_return = cleaned.clone();
+        let _ = self
+            .db
+            .set_setting("printer_name_return", cleaned.as_deref().unwrap_or(""));
+    }
+
+    pub fn set_printer_name_jig(&mut self, name: Option<String>) {
+        let cleaned = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.printer_name_jig = cleaned.clone();
+        let _ = self
+            .db
+            .set_setting("printer_name_jig", cleaned.as_deref().unwrap_or(""));
+    }
+
+    pub fn save_jig_label_settings(&mut self) {
+        let _ = self
+            .db
+            .set_setting("jig_label_font_family", self.jig_label.font_family.as_str());
+        let _ = self
+            .db
+            .set_setting("jig_label_font_weight", self.jig_label.weight.as_str());
+        let _ = self.db.set_setting(
+            "jig_label_font_scale",
+            &format!("{:.2}", self.jig_label.size_scale),
+        );
+        let _ = self.db.set_setting(
+            "jig_label_rotate_90",
+            if self.jig_label.rotate_90 {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let _ = self.db.set_setting(
+            "jig_label_show_qr",
+            if self.jig_label.show_qr {
+                "true"
+            } else {
+                "false"
+            },
+        );
     }
 
     pub fn save_and_apply_ui_settings(

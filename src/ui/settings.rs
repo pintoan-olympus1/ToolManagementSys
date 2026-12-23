@@ -238,6 +238,133 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         });
                 });
 
+                cols[0].add_space(12.0);
+
+                // Card 3 (Left): Label Printers Setup (Zebra vs Brother P-Touch Cube)
+                if !app.printers_loaded {
+                    app.refresh_installed_printers();
+                }
+                let installed = app.installed_printers.clone();
+                let mut cur_ret_printer = app.printer_name_return.clone();
+                let mut cur_jig_printer = app.printer_name_jig.clone();
+                let mut ret_printer_changed = false;
+                let mut jig_printer_changed = false;
+                let mut refresh_printers_clicked = false;
+
+                ui::card_frame(&cols[0]).show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            ui::strong_text("Label Printers")
+                                .size(17.0)
+                                .color(p.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui::compact_button(ui, "Refresh").clicked() {
+                                refresh_printers_clicked = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Assign separate Windows printers for Return/Text labels (80×30mm) and Jig labels (35×18mm P-Touch Cube).",
+                        )
+                        .size(13.0)
+                        .color(p.text_secondary),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("settings_printers_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                ui::strong_text("Return / Text (80×30mm):")
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                            );
+                            let ret_label = cur_ret_printer
+                                .as_deref()
+                                .unwrap_or("System Default / Ask");
+                            egui::ComboBox::from_id_salt("settings_printer_return")
+                                .selected_text(ret_label)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut cur_ret_printer,
+                                            None,
+                                            "System Default / Ask",
+                                        )
+                                        .clicked()
+                                    {
+                                        ret_printer_changed = true;
+                                    }
+                                    for name in &installed {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cur_ret_printer,
+                                                Some(name.clone()),
+                                                name,
+                                            )
+                                            .clicked()
+                                        {
+                                            ret_printer_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(
+                                ui::strong_text("Jig Label (35×18mm):")
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                            );
+                            let jig_label = cur_jig_printer
+                                .as_deref()
+                                .unwrap_or("System Default / Ask");
+                            egui::ComboBox::from_id_salt("settings_printer_jig")
+                                .selected_text(jig_label)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut cur_jig_printer,
+                                            None,
+                                            "System Default / Ask",
+                                        )
+                                        .clicked()
+                                    {
+                                        jig_printer_changed = true;
+                                    }
+                                    for name in &installed {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cur_jig_printer,
+                                                Some(name.clone()),
+                                                name,
+                                            )
+                                            .clicked()
+                                        {
+                                            jig_printer_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+                        });
+                });
+
+                if refresh_printers_clicked {
+                    app.refresh_installed_printers();
+                }
+                if ret_printer_changed {
+                    app.set_printer_name_return(cur_ret_printer);
+                }
+                if jig_printer_changed {
+                    app.set_printer_name_jig(cur_jig_printer);
+                }
+
                 // RIGHT COLUMN: Card 3 = Tool Images Folder | Card 4 = Application Updates
                 ui::card_frame(&cols[1]).show(&mut cols[1], |ui| {
                     ui.set_width(ui.available_width());
