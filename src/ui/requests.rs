@@ -119,7 +119,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         "Type",
                         "Code",
                         "Tool & Note",
-                        "Bench / WS",
+                        "Target",
                         "Qty (Cent)",
                         "Est. Cost",
                         "Priority",
@@ -166,15 +166,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             });
                         });
                         row.col(|ui| {
-                            let target = match (
-                                req.workbench_code.as_deref(),
-                                req.work_standard_code.as_deref(),
-                            ) {
-                                (Some(wb), Some(ws)) => format!("{} ({})", wb, ws),
-                                (Some(wb), None) => wb.to_string(),
-                                (None, Some(ws)) => format!("Central ({})", ws),
-                                (None, None) => "Central".to_string(),
-                            };
+                            let target = req.workbench_code.as_deref().unwrap_or("Central");
                             ui.label(RichText::new(target).color(p.text_primary));
                         });
                         row.col(|ui| {
@@ -402,11 +394,19 @@ pub fn render_request_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         ui.end_row();
                     } else {
                         ui.label("New Tool Code:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut modal.new_tool_code)
-                                .hint_text("e.g. GAU-NEW-01")
-                                .desired_width(250.0),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.new_tool_code)
+                                    .hint_text("Blank -> auto EXJIGxxx")
+                                    .desired_width(168.0),
+                            );
+                            if ui::compact_button(ui, "Gen EXJIG")
+                                .on_hover_text("Generate next sequential EXJIGxxx reference")
+                                .clicked()
+                            {
+                                modal.new_tool_code = app.next_exjig_code();
+                            }
+                        });
                         ui.end_row();
 
                         ui.label("New Tool Name *:");
@@ -446,27 +446,6 @@ pub fn render_request_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                                     &mut modal.workbench_id,
                                     Some(wb.id),
                                     format!("{} — {}", wb.code, wb.name),
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("Work Standard (opt):");
-                    let ws_text = modal
-                        .work_standard_id
-                        .and_then(|id| app.work_standards.iter().find(|w| w.id == id))
-                        .map(|w| format!("{} — {}", w.code, w.title))
-                        .unwrap_or_else(|| "None".to_string());
-                    egui::ComboBox::from_id_salt("req_modal_ws_combo")
-                        .selected_text(ws_text)
-                        .width(250.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut modal.work_standard_id, None, "None");
-                            for ws in &app.work_standards {
-                                ui.selectable_value(
-                                    &mut modal.work_standard_id,
-                                    Some(ws.id),
-                                    format!("{} — {}", ws.code, ws.title),
                                 );
                             }
                         });
@@ -562,7 +541,6 @@ pub fn render_request_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                 app.db.create_internal_request(
                     tool_id,
                     wb_id,
-                    modal.work_standard_id,
                     modal.quantity,
                     modal.priority,
                     &modal.note,
@@ -588,7 +566,6 @@ pub fn render_request_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         None,
                         None,
                         modal.workbench_id,
-                        modal.work_standard_id,
                         modal.quantity,
                         est_cents,
                         modal.priority,
@@ -600,7 +577,6 @@ pub fn render_request_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         Some(&modal.new_tool_code),
                         Some(&modal.new_tool_name),
                         modal.workbench_id,
-                        modal.work_standard_id,
                         modal.quantity,
                         est_cents,
                         modal.priority,

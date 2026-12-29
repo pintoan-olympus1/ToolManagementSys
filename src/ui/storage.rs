@@ -1,14 +1,29 @@
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
 
-use crate::app::{ConfirmDelete, JigsToolsApp, WorkbenchModalState};
-use crate::models::{format_cents, parse_dollars_to_cents, MovementType, Workbench};
+use crate::app::{
+    CentralStorageModalState, ConfirmDelete, JigsToolsApp, WorkbenchModalState,
+    WorkbenchPositionModalState,
+};
+use crate::models::{
+    format_cents, next_central_storage_code, next_workbench_code, parse_dollars_to_cents,
+    CentralStorage, MovementType, Workbench, WorkbenchPosition,
+};
 use crate::ui;
 
 enum StorageAction {
+    EditCentralStorage(CentralStorage),
+    DeleteCentralStorage(i64, String),
     EditWorkbench(Workbench),
     DeleteWorkbench(i64, String),
     SelectWorkbench(Option<i64>),
+    EditWorkbenchItemPosition {
+        workbench_id: i64,
+        workbench_code: String,
+        tool_id: i64,
+        tool_code: String,
+        current_position: String,
+    },
     ReturnItemToCentral {
         tool_id: i64,
         workbench_id: i64,
@@ -31,19 +46,74 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui::primary_button(ui, "+ New Workbench").clicked() {
+                let suggested = next_workbench_code(&app.workbenches);
                 app.workbench_modal = Some(WorkbenchModalState {
                     editing_id: None,
-                    code: String::new(),
+                    code: suggested,
                     name: String::new(),
                     location_area: String::new(),
-                    default_model_id: None,
+                });
+            }
+            if ui::compact_button(ui, "+ New Central Storage").clicked() {
+                let suggested = next_central_storage_code(&app.central_storages);
+                app.central_storage_modal = Some(CentralStorageModalState {
+                    editing_id: None,
+                    code: suggested,
+                    name: String::new(),
+                    location_area: String::new(),
                 });
             }
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     let mut action: Option<StorageAction> = None;
+
+    // Compact Central Storage Locations Strip (SCA050, SCA051, ...)
+    ui::card_frame(ui).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                ui::strong_text("Central Storages (Loc-Drw-Col-Line):")
+                    .size(14.0)
+                    .color(p.text_primary),
+            );
+            if app.central_storages.is_empty() {
+                ui.label(
+                    RichText::new("None configured yet — click '+ New Central Storage'.")
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+            } else {
+                for cs in &app.central_storages {
+                    ui::subcard_frame(ui, false).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui::code_badge(ui, &cs.code);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({} tool{})",
+                                    cs.name,
+                                    cs.tool_count,
+                                    if cs.tool_count == 1 { "" } else { "s" }
+                                ))
+                                .size(13.0)
+                                .color(p.text_secondary),
+                            );
+                            if ui::compact_button(ui, "Edit").clicked() {
+                                action = Some(StorageAction::EditCentralStorage(cs.clone()));
+                            }
+                            if ui::danger_compact_button(ui, "X").clicked() {
+                                action = Some(StorageAction::DeleteCentralStorage(
+                                    cs.id,
+                                    format!("{} ({})", cs.code, cs.name),
+                                ));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    });
+    ui.add_space(8.0);
 
     // Top section: Left = Workbenches & Bench Inventory, Right = Execute Stock Movement
     ui.columns(2, |cols| {
@@ -135,14 +205,15 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                     TableBuilder::new(ui)
                         .striped(true)
                         .max_scroll_height(200.0)
-                        .column(Column::exact(74.0)) // Bench
-                        .column(Column::exact(108.0)) // Tool Code
-                        .column(Column::remainder().at_least(115.0)) // Tool Name
-                        .column(Column::exact(50.0)) // Qty
-                        .column(Column::exact(84.0)) // Value
-                        .column(Column::exact(170.0)) // Actions
+                        .column(Column::exact(68.0)) // Bench
+                        .column(Column::exact(88.0)) // Position (WSBxxx-DD)
+                        .column(Column::exact(96.0)) // Tool Code
+                        .column(Column::remainder().at_least(95.0)) // Tool Name
+                        .column(Column::exact(42.0)) // Qty
+                        .column(Column::exact(76.0)) // Value
+                        .column(Column::exact(186.0)) // Actions
                         .header(30.0, |mut header| {
-                            for h in ["Bench", "Code", "Tool", "Qty", "Value", "Actions"] {
+                            for h in ["Bench", "Position", "Code", "Tool", "Qty", "Value", "Actions"] {
                                 header.col(|ui| {
                                     ui.label(ui::strong_text(h).color(p.text_primary));
                                 });
@@ -155,6 +226,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                 let wb_id = item.workbench_id;
                                 let tool_id = item.tool_id;
                                 let wb_code = item.workbench_code.clone();
+                                let pos = item.position.clone();
                                 let t_code = item.tool_code.clone();
                                 let t_name = item.tool_name.clone();
                                 let qty = item.quantity;
@@ -164,6 +236,20 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     ui.label(
                                         RichText::new(&wb_code).strong().color(p.text_primary),
                                     );
+                                });
+                                row.col(|ui| {
+                                    if pos.is_empty() {
+                                        ui.label(RichText::new("-").color(p.text_secondary));
+                                    } else {
+                                        let lbl = ui.label(
+                                            RichText::new(&pos)
+                                                .strong()
+                                                .color(p.accent_text),
+                                        );
+                                        if let Some(wp) = WorkbenchPosition::parse(&pos) {
+                                            lbl.on_hover_text(wp.describe());
+                                        }
+                                    }
                                 });
                                 row.col(|ui| {
                                     ui.label(RichText::new(&t_code).color(p.text_primary));
@@ -183,6 +269,16 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                 });
                                 row.col(|ui| {
                                     ui.horizontal(|ui| {
+                                        if ui::compact_button(ui, "Pos").clicked() {
+                                            action =
+                                                Some(StorageAction::EditWorkbenchItemPosition {
+                                                    workbench_id: wb_id,
+                                                    workbench_code: wb_code.clone(),
+                                                    tool_id,
+                                                    tool_code: t_code.clone(),
+                                                    current_position: pos.clone(),
+                                                });
+                                        }
                                         if ui::compact_button(ui, "Return 1").clicked() {
                                             action = Some(StorageAction::ReturnItemToCentral {
                                                 tool_id,
@@ -220,6 +316,10 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                     RichText::new("Add at least one tool to the Catalog first.")
                         .color(p.text_secondary),
                 );
+                ui.add_space(8.0);
+                if ui::primary_button(ui, "+ New EXJIG (Unmarked Jig)").clicked() {
+                    app.open_new_exjig_modal();
+                }
                 return;
             }
 
@@ -251,27 +351,41 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         .map(|t| format!("{} — {} (Central: {})", t.code, t.name, t.central_qty))
                         .unwrap_or_else(|| "Select Tool...".to_string());
 
-                    egui::ComboBox::from_id_salt("mv_tool_combo")
-                        .selected_text(tool_text)
-                        .width(310.0)
-                        .show_ui(ui, |ui| {
-                            for t in &app.all_tools {
-                                let label =
-                                    format!("{} — {} (Central: {})", t.code, t.name, t.central_qty);
-                                if ui
-                                    .selectable_value(
-                                        &mut app.transfer_form.tool_id,
-                                        Some(t.id),
-                                        label,
-                                    )
-                                    .clicked()
-                                {
-                                    app.transfer_form.new_central_qty = t.central_qty;
-                                    app.transfer_form.unit_cost_str =
-                                        crate::models::cents_to_editable_string(t.unit_cost_cents);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("mv_tool_combo")
+                            .selected_text(tool_text)
+                            .width(245.0)
+                            .show_ui(ui, |ui| {
+                                for t in &app.all_tools {
+                                    let label = format!(
+                                        "{} — {} (Central: {})",
+                                        t.code, t.name, t.central_qty
+                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.transfer_form.tool_id,
+                                            Some(t.id),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        app.transfer_form.new_central_qty = t.central_qty;
+                                        app.transfer_form.unit_cost_str =
+                                            crate::models::cents_to_editable_string(
+                                                t.unit_cost_cents,
+                                            );
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        if ui::compact_button(ui, "+ EXJIG")
+                            .on_hover_text(
+                                "Create a new unmarked jig with an auto-generated EXJIGxxx reference",
+                            )
+                            .clicked()
+                        {
+                            app.open_new_exjig_modal();
+                        }
+                    });
                     ui.end_row();
 
                     let mt = app.transfer_form.movement_type;
@@ -316,13 +430,48 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             .width(250.0)
                             .show_ui(ui, |ui| {
                                 for wb in &app.workbenches {
-                                    ui.selectable_value(
-                                        &mut app.transfer_form.to_workbench_id,
-                                        Some(wb.id),
-                                        format!("{} — {}", wb.code, wb.name),
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.transfer_form.to_workbench_id,
+                                            Some(wb.id),
+                                            format!("{} — {}", wb.code, wb.name),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.transfer_form.wb_loc_code = wb.code.clone();
+                                    }
                                 }
                             });
+                        ui.end_row();
+
+                        ui.label("Bench Pos (Loc-Drw):");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.transfer_form.wb_loc_code)
+                                    .hint_text("WSB001")
+                                    .desired_width(82.0),
+                            );
+                            ui.label("Drw:");
+                            ui.add(
+                                egui::DragValue::new(&mut app.transfer_form.wb_drawer)
+                                    .range(0..=99),
+                            );
+                            let preview = if app.transfer_form.wb_drawer == 0 {
+                                "(no drawer)".to_string()
+                            } else {
+                                WorkbenchPosition {
+                                    location: app.transfer_form.wb_loc_code.clone(),
+                                    drawer: app.transfer_form.wb_drawer,
+                                }
+                                .format_code()
+                            };
+                            ui.label(
+                                RichText::new(preview)
+                                    .size(12.5)
+                                    .color(p.accent_text)
+                                    .strong(),
+                            );
+                        });
                         ui.end_row();
                     }
 
@@ -617,13 +766,23 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
 
     if let Some(act) = action {
         match act {
+            StorageAction::EditCentralStorage(cs) => {
+                app.central_storage_modal = Some(CentralStorageModalState {
+                    editing_id: Some(cs.id),
+                    code: cs.code,
+                    name: cs.name,
+                    location_area: cs.location_area,
+                });
+            }
+            StorageAction::DeleteCentralStorage(id, label) => {
+                app.confirm_delete = Some(ConfirmDelete::CentralStorage { id, label });
+            }
             StorageAction::EditWorkbench(wb) => {
                 app.workbench_modal = Some(WorkbenchModalState {
                     editing_id: Some(wb.id),
                     code: wb.code,
                     name: wb.name,
                     location_area: wb.location_area,
-                    default_model_id: wb.default_model_id,
                 });
             }
             StorageAction::DeleteWorkbench(id, label) => {
@@ -632,6 +791,28 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             StorageAction::SelectWorkbench(wb_id) => {
                 app.selected_workbench_id = wb_id;
                 app.reload_all();
+            }
+            StorageAction::EditWorkbenchItemPosition {
+                workbench_id,
+                workbench_code,
+                tool_id,
+                tool_code,
+                current_position,
+            } => {
+                let (loc_code, drawer) =
+                    if let Some(wp) = WorkbenchPosition::parse(&current_position) {
+                        (wp.location, wp.drawer)
+                    } else {
+                        (workbench_code.clone(), 1)
+                    };
+                app.wb_position_modal = Some(WorkbenchPositionModalState {
+                    workbench_id,
+                    workbench_code,
+                    tool_id,
+                    tool_code,
+                    loc_code,
+                    drawer,
+                });
             }
             StorageAction::ReturnItemToCentral {
                 tool_id,
@@ -663,7 +844,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
         }
     }
 
+    render_central_storage_modal(app, ui.ctx());
     render_workbench_modal(app, ui.ctx());
+    render_wb_position_modal(app, ui.ctx());
 }
 
 fn execute_transfer_form(app: &mut JigsToolsApp) {
@@ -673,6 +856,15 @@ fn execute_transfer_form(app: &mut JigsToolsApp) {
     };
     let qty = app.transfer_form.quantity;
     let notes = app.transfer_form.notes.clone();
+    let dest_pos = if app.transfer_form.wb_drawer > 0 {
+        WorkbenchPosition {
+            location: app.transfer_form.wb_loc_code.clone(),
+            drawer: app.transfer_form.wb_drawer,
+        }
+        .format_code()
+    } else {
+        String::new()
+    };
 
     let res = match app.transfer_form.movement_type {
         MovementType::CentralToWorkbench => {
@@ -681,7 +873,7 @@ fn execute_transfer_form(app: &mut JigsToolsApp) {
                 return;
             };
             app.db
-                .move_central_to_workbench(tool_id, to_wb, qty, None, &notes)
+                .move_central_to_workbench(tool_id, to_wb, qty, None, &dest_pos, &notes)
                 .map(|_| "Transferred stock from Central Storage to Workbench.".to_string())
         }
         MovementType::WorkbenchToCentral => {
@@ -702,7 +894,7 @@ fn execute_transfer_form(app: &mut JigsToolsApp) {
                 return;
             };
             app.db
-                .move_workbench_to_workbench(tool_id, from_wb, to_wb, qty, &notes)
+                .move_workbench_to_workbench(tool_id, from_wb, to_wb, qty, &dest_pos, &notes)
                 .map(|_| "Transferred stock between workbenches.".to_string())
         }
         MovementType::CentralRestock => {
@@ -763,7 +955,7 @@ fn render_workbench_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                     ui.label("Workbench Code *:");
                     ui.add(
                         egui::TextEdit::singleline(&mut modal.code)
-                            .hint_text("e.g. WB-01")
+                            .hint_text("e.g. WSB001")
                             .desired_width(220.0),
                     );
                     ui.end_row();
@@ -782,27 +974,6 @@ fn render_workbench_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                             .hint_text("e.g. Line A - Station 1")
                             .desired_width(220.0),
                     );
-                    ui.end_row();
-
-                    ui.label("Default Model:");
-                    let model_label = modal
-                        .default_model_id
-                        .and_then(|id| app.models.iter().find(|m| m.id == id))
-                        .map(|m| format!("{} - {}", m.code, m.name))
-                        .unwrap_or_else(|| "None".to_string());
-                    egui::ComboBox::from_id_salt("wb_modal_model_combo")
-                        .selected_text(model_label)
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut modal.default_model_id, None, "None");
-                            for m in &app.models {
-                                ui.selectable_value(
-                                    &mut modal.default_model_id,
-                                    Some(m.id),
-                                    format!("{} - {}", m.code, m.name),
-                                );
-                            }
-                        });
                     ui.end_row();
                 });
 
@@ -823,7 +994,6 @@ fn render_workbench_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             &modal.code,
             &modal.name,
             &modal.location_area,
-            modal.default_model_id,
         ) {
             Ok(id) => {
                 app.selected_workbench_id = Some(id);
@@ -837,5 +1007,191 @@ fn render_workbench_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
         }
     } else if keep_open {
         app.workbench_modal = Some(modal);
+    }
+}
+
+fn render_central_storage_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
+    let Some(mut modal) = app.central_storage_modal.take() else {
+        return;
+    };
+
+    let title = if modal.editing_id.is_some() {
+        "Edit Central Storage"
+    } else {
+        "New Central Storage"
+    };
+    let mut keep_open = true;
+    let mut save = false;
+
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let p = ui::palette(ui);
+            ui.set_min_width(400.0);
+            egui::Grid::new("cs_modal_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Storage Code *:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.code)
+                            .hint_text("e.g. SCA050, SCA051")
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Storage Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.name)
+                            .hint_text("e.g. Central Cabinet 050")
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Area / Room:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.location_area)
+                            .hint_text("e.g. Tool Crib Room A")
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+                });
+
+            if modal.editing_id.is_some() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Renaming the code automatically updates linked tool coordinate prefixes.",
+                    )
+                    .size(12.5)
+                    .color(p.text_secondary),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui::primary_button(ui, "Save Storage").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    keep_open = false;
+                }
+            });
+        });
+
+    if save {
+        match app.db.save_central_storage(
+            modal.editing_id,
+            &modal.code,
+            &modal.name,
+            &modal.location_area,
+        ) {
+            Ok(_) => {
+                app.notify_ok(format!(
+                    "Central storage '{}' saved.",
+                    modal.code.trim().to_ascii_uppercase()
+                ));
+                app.reload_all();
+            }
+            Err(e) => {
+                app.notify_err(e);
+                app.central_storage_modal = Some(modal);
+            }
+        }
+    } else if keep_open {
+        app.central_storage_modal = Some(modal);
+    }
+}
+
+fn render_wb_position_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
+    let Some(mut modal) = app.wb_position_modal.take() else {
+        return;
+    };
+
+    let mut keep_open = true;
+    let mut save = false;
+    let mut clear = false;
+
+    egui::Window::new(format!(
+        "Set Workbench Position — {} @ {}",
+        modal.tool_code, modal.workbench_code
+    ))
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+    .show(ctx, |ui| {
+        let p = ui::palette(ui);
+        ui.set_min_width(360.0);
+        ui.label(
+            RichText::new("Workbench position uses Location-Drawer only (e.g. WSB001-02).")
+                .size(13.0)
+                .color(p.text_secondary),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Location:");
+            ui.add(
+                egui::TextEdit::singleline(&mut modal.loc_code)
+                    .hint_text("WSB001")
+                    .desired_width(100.0),
+            );
+            ui.label("Drawer:");
+            ui.add(egui::DragValue::new(&mut modal.drawer).range(1..=99));
+        });
+        let wp = WorkbenchPosition {
+            location: modal.loc_code.clone(),
+            drawer: modal.drawer,
+        };
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("{}  •  {}", wp.format_code(), wp.describe()))
+                .color(p.accent_text)
+                .strong(),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui::primary_button(ui, "Save Position").clicked() {
+                save = true;
+            }
+            if ui::compact_button(ui, "Clear").clicked() {
+                clear = true;
+            }
+            if ui.button("Cancel").clicked() {
+                keep_open = false;
+            }
+        });
+    });
+
+    if save || clear {
+        let new_pos = if clear {
+            String::new()
+        } else {
+            WorkbenchPosition {
+                location: modal.loc_code.clone(),
+                drawer: modal.drawer,
+            }
+            .format_code()
+        };
+        match app
+            .db
+            .update_workbench_item_position(modal.workbench_id, modal.tool_id, &new_pos)
+        {
+            Ok(()) => {
+                app.notify_ok(if new_pos.is_empty() {
+                    format!("Cleared position for {}.", modal.tool_code)
+                } else {
+                    format!("Updated {} position to {}.", modal.tool_code, new_pos)
+                });
+                app.reload_all();
+            }
+            Err(e) => {
+                app.notify_err(e);
+                app.wb_position_modal = Some(modal);
+            }
+        }
+    } else if keep_open {
+        app.wb_position_modal = Some(modal);
     }
 }

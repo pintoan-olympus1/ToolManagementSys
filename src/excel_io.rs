@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -8,7 +8,10 @@ use flate2::read::DeflateDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use crate::models::{format_cents, parse_dollars_to_cents, AlertLevel, Tool, ToolCategory};
+use crate::models::{
+    format_cents, format_exjig_code, parse_comma_list, parse_dollars_to_cents, parse_exjig_number,
+    AlertLevel, Tool, ToolCategory,
+};
 
 #[derive(Debug, Clone)]
 pub struct ImportedToolRow {
@@ -17,9 +20,6 @@ pub struct ImportedToolRow {
     pub category: ToolCategory,
     pub work_standards: Vec<String>,
     pub models: Vec<String>,
-    pub process: String,
-    pub verification_status: String,
-    pub evidence_source: String,
     pub description: String,
     pub central_qty: Option<i64>,
     pub central_location: Option<String>,
@@ -38,27 +38,37 @@ pub struct ParsedToolImport {
 pub struct ImportSummary {
     pub tools_created: usize,
     pub tools_updated: usize,
-    pub models_created: usize,
-    pub work_standards_created: usize,
-    pub links_added: usize,
 }
 
 /// Parses either an Excel `.xlsx` workbook or a `.csv` file into normalized `ImportedToolRow` entries.
+#[cfg(test)]
 pub fn parse_tool_table_file(path: &Path) -> Result<ParsedToolImport> {
+    parse_tool_table_file_with_options(path, None)
+}
+
+/// Parses an `.xlsx` or `.csv` file, optionally assigning sequential `EXJIGxxx` codes
+/// (starting at `auto_exjig_start_seq`) to rows that have a tool name but empty/`Unassigned` Reference.
+pub fn parse_tool_table_file_with_options(
+    path: &Path,
+    auto_exjig_start_seq: Option<u32>,
+) -> Result<ParsedToolImport> {
     let is_csv = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("csv"))
         .unwrap_or(false);
     if is_csv {
-        parse_tool_table_csv(path)
+        parse_tool_table_csv_with_options(path, auto_exjig_start_seq)
     } else {
-        parse_tool_table_xlsx(path)
+        parse_tool_table_xlsx_with_options(path, auto_exjig_start_seq)
     }
 }
 
 /// Parses a UTF-8 (with optional BOM) RFC 4180 `.csv` file into normalized `ImportedToolRow` entries.
-pub fn parse_tool_table_csv(path: &Path) -> Result<ParsedToolImport> {
+fn parse_tool_table_csv_with_options(
+    path: &Path,
+    auto_exjig_start_seq: Option<u32>,
+) -> Result<ParsedToolImport> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("Failed to read CSV file '{}'", path.display()))?;
     let content = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
@@ -68,11 +78,14 @@ pub fn parse_tool_table_csv(path: &Path) -> Result<ParsedToolImport> {
         .and_then(|s| s.to_str())
         .unwrap_or("CSV")
         .to_string();
-    parse_grid_into_import(label, &grid)
+    parse_grid_into_import(label, &grid, auto_exjig_start_seq)
 }
 
 /// Parses an Excel `.xlsx` file (such as `tooltable.xlsx`) into normalized `ImportedToolRow` entries.
-pub fn parse_tool_table_xlsx(path: &Path) -> Result<ParsedToolImport> {
+fn parse_tool_table_xlsx_with_options(
+    path: &Path,
+    auto_exjig_start_seq: Option<u32>,
+) -> Result<ParsedToolImport> {
     let bytes = fs::read(path)
         .with_context(|| format!("Failed to read Excel file '{}'", path.display()))?;
     let entries = read_zip_entries(&bytes)
@@ -90,10 +103,14 @@ pub fn parse_tool_table_xlsx(path: &Path) -> Result<ParsedToolImport> {
         .ok_or_else(|| anyhow!("Worksheet '{}' not found inside .xlsx archive", sheet_path))?;
 
     let grid = parse_worksheet_rows(&String::from_utf8_lossy(sheet_xml_bytes), &shared_strings)?;
-    parse_grid_into_import(sheet_name, &grid)
+    parse_grid_into_import(sheet_name, &grid, auto_exjig_start_seq)
 }
 
-fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<ParsedToolImport> {
+fn parse_grid_into_import(
+    sheet_name: String,
+    grid: &[Vec<String>],
+    auto_exjig_start_seq: Option<u32>,
+) -> Result<ParsedToolImport> {
     if grid.is_empty() {
         bail!("Worksheet '{}' is empty.", sheet_name);
     }
@@ -121,19 +138,54 @@ fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<Pa
     let mut merged_rows: Vec<ImportedToolRow> = Vec::new();
     let mut code_to_idx: HashMap<String, usize> = HashMap::new();
 
+    // Ensure auto-assigned EXJIG codes also avoid colliding with explicit EXJIGxxx rows in the sheet
+    let mut next_exjig_seq = auto_exjig_start_seq.map(|start| {
+        let mut seq = start.max(1);
+        for row in grid.iter().skip(header_row_idx + 1) {
+            let raw_code = cell_str(row, cols.reference).trim();
+            if let Some(n) = parse_exjig_number(raw_code) {
+                seq = seq.max(n.saturating_add(1));
+            }
+        }
+        seq
+    });
+    let mut auto_assigned_count = 0usize;
+
     for (offset, row) in grid.iter().skip(header_row_idx + 1).enumerate() {
         let excel_row_num = header_row_idx + offset + 2;
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
 
-        let code = cell_str(row, cols.reference).trim().to_string();
-        if code.is_empty() {
-            warnings.push(format!("Row {}: skipped (empty Reference).", excel_row_num));
-            continue;
-        }
-
+        let raw_code = cell_str(row, cols.reference).trim();
         let raw_name = cell_str(row, cols.name).trim().to_string();
+        let missing_ref = raw_code.is_empty()
+            || raw_code.eq_ignore_ascii_case("unassigned")
+            || raw_code.eq_ignore_ascii_case("none")
+            || raw_code.eq_ignore_ascii_case("n/a")
+            || raw_code == "-";
+
+        let code = if missing_ref {
+            if let Some(ref mut seq) = next_exjig_seq {
+                if !raw_name.is_empty() {
+                    let generated = format_exjig_code(*seq);
+                    *seq = seq.saturating_add(1);
+                    auto_assigned_count += 1;
+                    generated
+                } else {
+                    warnings.push(format!(
+                        "Row {}: skipped (empty Reference and Tool Name).",
+                        excel_row_num
+                    ));
+                    continue;
+                }
+            } else {
+                warnings.push(format!("Row {}: skipped (empty Reference).", excel_row_num));
+                continue;
+            }
+        } else {
+            raw_code.to_string()
+        };
         let name = if raw_name.is_empty() {
             code.clone()
         } else {
@@ -141,12 +193,9 @@ fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<Pa
         };
 
         let raw_ws = cell_str(row, cols.work_standard);
-        let work_standards = parse_work_standard_list(raw_ws);
-        let models = parse_model_list(cell_str(row, cols.models));
+        let work_standards = parse_comma_list(raw_ws);
+        let models = parse_comma_list(cell_str(row, cols.models));
 
-        let process = cell_str(row, cols.process).trim().to_string();
-        let verification_status = cell_str(row, cols.verification_status).trim().to_string();
-        let evidence_source = cell_str(row, cols.evidence_source).trim().to_string();
         let description = cell_str(row, cols.description).trim().to_string();
 
         let category = cols
@@ -191,15 +240,6 @@ fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<Pa
                     existing.models.push(m);
                 }
             }
-            if existing.process.is_empty() && !process.is_empty() {
-                existing.process = process;
-            }
-            if existing.verification_status.is_empty() && !verification_status.is_empty() {
-                existing.verification_status = verification_status;
-            }
-            if existing.evidence_source.is_empty() && !evidence_source.is_empty() {
-                existing.evidence_source = evidence_source;
-            }
             if existing.description.is_empty() && !description.is_empty() {
                 existing.description = description;
             }
@@ -211,9 +251,6 @@ fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<Pa
                 category,
                 work_standards,
                 models,
-                process,
-                verification_status,
-                evidence_source,
                 description,
                 central_qty,
                 central_location,
@@ -221,6 +258,13 @@ fn parse_grid_into_import(sheet_name: String, grid: &[Vec<String>]) -> Result<Pa
                 unit_cost_cents,
             });
         }
+    }
+
+    if auto_assigned_count > 0 {
+        warnings.push(format!(
+            "Auto-assigned {} EXJIGxxx reference(s) for rows without Reference.",
+            auto_assigned_count
+        ));
     }
 
     Ok(ParsedToolImport {
@@ -245,9 +289,6 @@ pub fn export_filtered_tools_csv(path: &Path, tools: &[Tool]) -> Result<()> {
         "Models",
         "Tool Name / Description",
         "Category",
-        "Process",
-        "Verification Status",
-        "Evidence Source",
         "Central Qty",
         "Central Bin",
         "Workbench Qty",
@@ -262,19 +303,10 @@ pub fn export_filtered_tools_csv(path: &Path, tools: &[Tool]) -> Result<()> {
         let ws_str = if tool.work_standards.is_empty() {
             "Unassigned".to_string()
         } else {
-            tool.work_standards
-                .iter()
-                .map(|w| w.work_standard_code.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            tool.work_standards.join(", ")
         };
 
-        let models_str = tool
-            .models
-            .iter()
-            .map(|m| m.model_code.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let models_str = tool.models.join(", ");
 
         let status_str = match tool.alert_level() {
             Some(AlertLevel::OutOfStock) => "Out of Stock",
@@ -294,9 +326,6 @@ pub fn export_filtered_tools_csv(path: &Path, tools: &[Tool]) -> Result<()> {
             models_str.as_str(),
             tool.name.as_str(),
             tool.category.as_str(),
-            tool.process.as_str(),
-            tool.verification_status.as_str(),
-            tool.evidence_source.as_str(),
             central_qty.as_str(),
             tool.central_location.as_str(),
             wb_qty.as_str(),
@@ -394,9 +423,6 @@ struct ColumnMap {
     work_standard: Option<usize>,
     models: Option<usize>,
     name: Option<usize>,
-    process: Option<usize>,
-    verification_status: Option<usize>,
-    evidence_source: Option<usize>,
     description: Option<usize>,
     category: Option<usize>,
     central_qty: Option<usize>,
@@ -441,15 +467,6 @@ fn map_header_columns(header_row: &[String]) -> ColumnMap {
                     map.description.get_or_insert(idx);
                 }
             }
-            "process" => {
-                map.process.get_or_insert(idx);
-            }
-            "verification status" | "status" => {
-                map.verification_status.get_or_insert(idx);
-            }
-            "evidence source" | "source" | "manual" | "reference doc" => {
-                map.evidence_source.get_or_insert(idx);
-            }
             "category" | "type" => {
                 map.category.get_or_insert(idx);
             }
@@ -486,48 +503,6 @@ fn parse_optional_i64(raw: &str) -> Option<i64> {
         return Some(v.max(0));
     }
     trimmed.parse::<f64>().ok().map(|f| (f.round() as i64).max(0))
-}
-
-fn parse_work_standard_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for token in raw.split([',', ';', '\n', '\r']) {
-        let t = token.trim();
-        if t.is_empty()
-            || t.eq_ignore_ascii_case("unassigned")
-            || t.eq_ignore_ascii_case("none")
-            || t.eq_ignore_ascii_case("n/a")
-            || t == "-"
-        {
-            continue;
-        }
-        let upper = t.to_ascii_uppercase();
-        if seen.insert(upper) {
-            out.push(t.to_string());
-        }
-    }
-    out
-}
-
-fn parse_model_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for token in raw.split([',', ';', '\n', '\r']) {
-        let t = token.trim();
-        if t.is_empty()
-            || t.eq_ignore_ascii_case("unassigned")
-            || t.eq_ignore_ascii_case("none")
-            || t.eq_ignore_ascii_case("n/a")
-            || t == "-"
-        {
-            continue;
-        }
-        let upper = t.to_ascii_uppercase();
-        if seen.insert(upper) {
-            out.push(t.to_string());
-        }
-    }
-    out
 }
 
 fn infer_category_from_name(name: &str) -> ToolCategory {
@@ -904,7 +879,6 @@ fn parse_worksheet_rows(xml: &str, shared_strings: &[String]) -> Result<Vec<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ToolModelLink, ToolWorkStandardLink};
     use std::path::PathBuf;
 
     #[test]
@@ -916,7 +890,7 @@ mod tests {
             return Ok(());
         }
 
-        let parsed = parse_tool_table_xlsx(&path)?;
+        let parsed = parse_tool_table_file(&path)?;
         assert_eq!(parsed.sheet_name, "List1");
         assert!(parsed.warnings.is_empty());
         assert_eq!(parsed.rows.len(), 6);
@@ -926,12 +900,6 @@ mod tests {
         assert_eq!(ja3943.name, "Holder nut clamping BF2 JIG");
         assert!(ja3943.work_standards.is_empty());
         assert_eq!(ja3943.models, vec!["ENF-V2", "ENF-VQ", "ENF-VT2"]);
-        assert_eq!(ja3943.process, "Repair / assembly");
-        assert_eq!(ja3943.verification_status, "Work standard unassigned");
-        assert_eq!(
-            ja3943.evidence_source,
-            "SM_ENF-V2_ENF-VT2_ENF-VQ_E (pp. 48)"
-        );
 
         let jb2592 = &parsed.rows[2];
         assert_eq!(jb2592.code, "JB2592");
@@ -959,9 +927,6 @@ mod tests {
             name: "Holder \"BF2\", Jig".into(),
             category: ToolCategory::Jig,
             description: String::new(),
-            process: "Repair / assembly".into(),
-            verification_status: "Work standard unassigned".into(),
-            evidence_source: "SM_ENF (pp. 48)".into(),
             image_path: None,
             image_paths: vec![],
             unit_cost_cents: 12500,
@@ -969,24 +934,8 @@ mod tests {
             central_location: "A-01".into(),
             min_central_qty: 1,
             workbench_qty: 1,
-            work_standards: vec![ToolWorkStandardLink {
-                work_standard_id: 1,
-                work_standard_code: "AFP20001".into(),
-                work_standard_title: "AFP20001".into(),
-                required_qty: 1,
-            }],
-            models: vec![
-                ToolModelLink {
-                    model_id: 1,
-                    model_code: "ENF-V2".into(),
-                    model_name: "ENF-V2".into(),
-                },
-                ToolModelLink {
-                    model_id: 2,
-                    model_code: "ENF-VQ".into(),
-                    model_name: "ENF-VQ".into(),
-                },
-            ],
+            work_standards: vec!["AFP20001".into()],
+            models: vec!["ENF-V2".into(), "ENF-VQ".into()],
             created_at: String::new(),
             updated_at: String::new(),
         }];
@@ -1011,6 +960,29 @@ mod tests {
         assert_eq!(parsed.rows[0].work_standards, vec!["AFP20001"]);
         assert_eq!(parsed.rows[0].models, vec!["ENF-V2", "ENF-VQ"]);
         assert_eq!(parsed.rows[0].unit_cost_cents, Some(12500));
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_auto_generates_exjig_for_missing_references() -> Result<()> {
+        let tmp = std::env::temp_dir().join("jigs_tools_exjig_import_test.csv");
+        let csv_content = "Reference,Tool Name\r\nEXJIG005,Existing Jig\r\n,Unmarked Clamp Jig\r\nUnassigned,Custom Holder\r\n";
+        fs::write(&tmp, csv_content)?;
+
+        // With auto-generation disabled, missing references are skipped
+        let skipped = parse_tool_table_file_with_options(&tmp, None)?;
+        assert_eq!(skipped.rows.len(), 1);
+        assert_eq!(skipped.rows[0].code, "EXJIG005");
+
+        // With auto-generation enabled starting at 3, starts above EXJIG005 in sheet -> EXJIG006, EXJIG007
+        let generated = parse_tool_table_file_with_options(&tmp, Some(3))?;
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(generated.rows.len(), 3);
+        assert_eq!(generated.rows[0].code, "EXJIG005");
+        assert_eq!(generated.rows[1].code, "EXJIG006");
+        assert_eq!(generated.rows[1].name, "Unmarked Clamp Jig");
+        assert_eq!(generated.rows[2].code, "EXJIG007");
+        assert_eq!(generated.rows[2].name, "Custom Holder");
         Ok(())
     }
 }

@@ -1,6 +1,9 @@
 use eframe::egui::{self, Color32, RichText};
 
 use crate::app::JigsToolsApp;
+use crate::label_printer::{
+    MAX_PTOUCH_LENGTH_MM, MAX_PTOUCH_TAPE_MM, MIN_PTOUCH_LENGTH_MM, MIN_PTOUCH_TAPE_MM,
+};
 use crate::ui::{self, FontTypeface, FontWeightMode, ThemeMode};
 use crate::updater::{self, ReleaseInfo, UpdaterUiState};
 
@@ -249,7 +252,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 let mut cur_jig_printer = app.printer_name_jig.clone();
                 let mut ret_printer_changed = false;
                 let mut jig_printer_changed = false;
+                let mut jig_dims_changed = false;
                 let mut refresh_printers_clicked = false;
+                let ptouch_dims = app.jig_label.format_dims();
 
                 ui::card_frame(&cols[0]).show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
@@ -267,9 +272,10 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(
-                            "Assign separate Windows printers for Return/Text labels (80×30mm) and Jig labels (35×18mm P-Touch Cube).",
-                        )
+                        RichText::new(format!(
+                            "Assign separate Windows printers for Return/Text labels (80×30mm) and P-Touch Cube Jig/Position labels ({}).",
+                            ptouch_dims
+                        ))
                         .size(13.0)
                         .color(p.text_secondary),
                     );
@@ -317,7 +323,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             ui.end_row();
 
                             ui.label(
-                                ui::strong_text("Jig Label (35×18mm):")
+                                ui::strong_text(format!("P-Touch ({} Jig/Pos):", ptouch_dims))
                                     .size(13.5)
                                     .color(p.text_primary),
                             );
@@ -352,6 +358,44 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     }
                                 });
                             ui.end_row();
+
+                            ui.label(
+                                ui::strong_text("P-Touch Size (Tape × Length):")
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut app.jig_label.tape_height_mm)
+                                            .range(MIN_PTOUCH_TAPE_MM..=MAX_PTOUCH_TAPE_MM)
+                                            .speed(0.5)
+                                            .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    jig_dims_changed = true;
+                                }
+                                ui.label(RichText::new("×").strong().color(p.text_secondary));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut app.jig_label.label_length_mm)
+                                            .range(MIN_PTOUCH_LENGTH_MM..=MAX_PTOUCH_LENGTH_MM)
+                                            .speed(0.5)
+                                            .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    jig_dims_changed = true;
+                                }
+                                if !app.jig_label.is_default_dims()
+                                    && ui::compact_button(ui, "Reset 18×35").clicked()
+                                {
+                                    app.jig_label.reset_dimensions();
+                                    jig_dims_changed = true;
+                                }
+                            });
+                            ui.end_row();
                         });
                 });
 
@@ -363,6 +407,9 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 }
                 if jig_printer_changed {
                     app.set_printer_name_jig(cur_jig_printer);
+                }
+                if jig_dims_changed {
+                    app.save_jig_label_settings();
                 }
 
                 // RIGHT COLUMN: Card 3 = Tool Images Folder | Card 4 = Application Updates

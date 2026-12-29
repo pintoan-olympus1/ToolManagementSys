@@ -284,56 +284,69 @@ pub enum AlertLevel {
     LowStock,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ProductModel {
-    pub id: i64,
-    pub code: String,
-    pub name: String,
-    pub description: String,
-    pub work_standard_ids: Vec<i64>,
-    pub created_at: String,
+/// Splits a comma/semicolon/newline-separated string into normalized, deduplicated tokens.
+/// Ignores blank entries and placeholder values (`Unassigned`, `None`, `N/A`, `NA`, `-`).
+/// Deduplicates case-insensitively while preserving first-seen display casing and order.
+pub fn parse_comma_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(|c| c == ',' || c == ';' || c == '\n' || c == '\r') {
+        let token = part.trim().trim_matches('"').trim();
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("unassigned")
+            || token.eq_ignore_ascii_case("none")
+            || token.eq_ignore_ascii_case("n/a")
+            || token.eq_ignore_ascii_case("na")
+            || token == "-"
+        {
+            continue;
+        }
+        let key = token.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(token.to_string());
+        }
+    }
+    out
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct WorkStandard {
-    pub id: i64,
-    pub code: String,
-    pub title: String,
-    pub description: String,
-    pub model_ids: Vec<i64>,
-    pub created_at: String,
+/// Joins normalized list tokens as a clean comma-separated string (`"ITEM1, ITEM2"`).
+pub fn format_comma_list(items: &[String]) -> String {
+    items.join(", ")
 }
 
-#[derive(Debug, Clone)]
-pub struct ToolWorkStandardLink {
-    pub work_standard_id: i64,
-    pub work_standard_code: String,
-    pub work_standard_title: String,
-    pub required_qty: i64,
+/// Merges incoming tokens into an existing list, preserving order and deduplicating case-insensitively.
+pub fn merge_comma_lists(existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut combined = String::new();
+    for item in existing.iter().chain(incoming.iter()) {
+        if !combined.is_empty() {
+            combined.push(',');
+        }
+        combined.push_str(item);
+    }
+    parse_comma_list(&combined)
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ToolModelLink {
-    pub model_id: i64,
-    pub model_code: String,
-    pub model_name: String,
+/// Returns true if `list` contains `needle` (ASCII case-insensitive, trimmed).
+pub fn contains_token_ci(list: &[String], needle: &str) -> bool {
+    let target = needle.trim();
+    if target.is_empty() {
+        return false;
+    }
+    list.iter().any(|s| s.eq_ignore_ascii_case(target))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum WorkStandardFilter {
     #[default]
     All,
     Unassigned,
-    Specific(i64),
+    Specific(String),
 }
 
 impl WorkStandardFilter {
-    pub fn specific_id(self) -> Option<i64> {
+    pub fn specific_code(&self) -> Option<&str> {
         match self {
-            WorkStandardFilter::Specific(id) => Some(id),
+            WorkStandardFilter::Specific(code) => Some(code.as_str()),
             _ => None,
         }
     }
@@ -347,9 +360,6 @@ pub struct Tool {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
-    pub process: String,
-    pub verification_status: String,
-    pub evidence_source: String,
     pub image_path: Option<String>,
     pub image_paths: Vec<String>,
     pub unit_cost_cents: i64,
@@ -357,8 +367,8 @@ pub struct Tool {
     pub central_location: String,
     pub min_central_qty: i64,
     pub workbench_qty: i64,
-    pub work_standards: Vec<ToolWorkStandardLink>,
-    pub models: Vec<ToolModelLink>,
+    pub work_standards: Vec<String>,
+    pub models: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -386,19 +396,12 @@ impl Tool {
             None
         }
     }
-
-    pub fn required_qty_for_ws(&self, work_standard_id: i64) -> Option<i64> {
-        self.work_standards
-            .iter()
-            .find(|l| l.work_standard_id == work_standard_id)
-            .map(|l| l.required_qty)
-    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolFilter {
     pub search: String,
-    pub model_id: Option<i64>,
+    pub model: Option<String>,
     pub work_standard: WorkStandardFilter,
     pub tool_id: Option<i64>,
     pub category: Option<String>,
@@ -412,19 +415,208 @@ pub struct ToolInput {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
-    pub process: String,
-    pub verification_status: String,
-    pub evidence_source: String,
     pub image_path: Option<String>,
     pub image_paths: Vec<String>,
     pub unit_cost_cents: i64,
     pub central_qty: i64,
     pub central_location: String,
     pub min_central_qty: i64,
-    /// Pairs of `(work_standard_id, required_qty)`
-    pub work_standard_links: Vec<(i64, i64)>,
-    /// Direct model links (`tool_models`)
-    pub model_ids: Vec<i64>,
+    pub work_standards: Vec<String>,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CentralStorage {
+    pub id: i64,
+    pub code: String,
+    pub name: String,
+    pub location_area: String,
+    pub tool_count: i64,
+    pub created_at: String,
+}
+
+/// Structured Central Storage coordinate: `<Location>-<Drawer>-<Column>-<Line>`,
+/// e.g. `SCA050-01-02-05` (Storage SCA050 • Drawer 1 • Column 2 • Line 5 front to back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CentralPosition {
+    pub location: String,
+    pub drawer: u32,
+    pub column: u32,
+    pub line: u32,
+}
+
+impl CentralPosition {
+    pub fn format_code(&self) -> String {
+        let loc = self.location.trim().to_ascii_uppercase();
+        if loc.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}-{:02}-{:02}-{:02}",
+            loc,
+            self.drawer.clamp(1, 99),
+            self.column.clamp(1, 99),
+            self.line.clamp(1, 99)
+        )
+    }
+
+    pub fn describe(&self) -> String {
+        let loc = self.location.trim().to_ascii_uppercase();
+        format!(
+            "Storage {} • Drawer {} • Column {} • Line {} (front to back)",
+            loc,
+            self.drawer.clamp(1, 99),
+            self.column.clamp(1, 99),
+            self.line.clamp(1, 99)
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.rsplitn(4, '-');
+        let line_s = parts.next()?;
+        let col_s = parts.next()?;
+        let drw_s = parts.next()?;
+        let loc_s = parts.next()?.trim();
+        if loc_s.is_empty() {
+            return None;
+        }
+        if !line_s.bytes().all(|b| b.is_ascii_digit())
+            || !col_s.bytes().all(|b| b.is_ascii_digit())
+            || !drw_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let drawer: u32 = drw_s.parse().ok()?;
+        let column: u32 = col_s.parse().ok()?;
+        let line: u32 = line_s.parse().ok()?;
+        if !(1..=99).contains(&drawer) || !(1..=99).contains(&column) || !(1..=99).contains(&line) {
+            return None;
+        }
+        Some(Self {
+            location: loc_s.to_ascii_uppercase(),
+            drawer,
+            column,
+            line,
+        })
+    }
+}
+
+/// Structured Workbench-in-use coordinate: `<Location>-<Drawer>`,
+/// e.g. `WSB001-02` (Workbench WSB001 • Drawer 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkbenchPosition {
+    pub location: String,
+    pub drawer: u32,
+}
+
+impl WorkbenchPosition {
+    pub fn format_code(&self) -> String {
+        let loc = self.location.trim().to_ascii_uppercase();
+        if loc.is_empty() || self.drawer == 0 {
+            return String::new();
+        }
+        format!("{}-{:02}", loc, self.drawer.clamp(1, 99))
+    }
+
+    pub fn describe(&self) -> String {
+        let loc = self.location.trim().to_ascii_uppercase();
+        format!("Workbench {} • Drawer {}", loc, self.drawer.clamp(1, 99))
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || CentralPosition::parse(trimmed).is_some() {
+            return None;
+        }
+        let (loc_s, drw_s) = trimmed.rsplit_once('-')?;
+        let loc_s = loc_s.trim();
+        if loc_s.is_empty() || !drw_s.bytes().all(|b| b.is_ascii_digit()) || drw_s.is_empty() {
+            return None;
+        }
+        // Reject 3-part trailing numeric coordinates (e.g. LOC-01-02)
+        if let Some((_, prev)) = loc_s.rsplit_once('-') {
+            if !prev.is_empty() && prev.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let drawer: u32 = drw_s.parse().ok()?;
+        if !(1..=99).contains(&drawer) {
+            return None;
+        }
+        Some(Self {
+            location: loc_s.to_ascii_uppercase(),
+            drawer,
+        })
+    }
+}
+
+pub const EXJIG_PREFIX: &str = "EXJIG";
+
+/// Extracts the positive sequence number from an `EXJIGxxx` reference (case-insensitive).
+pub fn parse_exjig_number(code: &str) -> Option<u32> {
+    let trimmed = code.trim();
+    if trimmed.len() <= EXJIG_PREFIX.len() {
+        return None;
+    }
+    let (prefix, rest) = trimmed.split_at(EXJIG_PREFIX.len());
+    if !prefix.eq_ignore_ascii_case(EXJIG_PREFIX) {
+        return None;
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = rest.parse().ok()?;
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Formats a 1-based sequence number as `EXJIG001`..`EXJIG999` (expanding to 4+ digits for `1000+`).
+pub fn format_exjig_code(seq: u32) -> String {
+    format!("{}{:03}", EXJIG_PREFIX, seq.max(1))
+}
+
+/// Suggests the next available `SCAxxx` code (starting at `SCA050`, then `SCA051`, ...).
+pub fn next_central_storage_code(existing: &[CentralStorage]) -> String {
+    let mut max_num: Option<u32> = None;
+    for cs in existing {
+        let up = cs.code.trim().to_ascii_uppercase();
+        if let Some(rest) = up.strip_prefix("SCA") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = rest.parse::<u32>() {
+                    max_num = Some(max_num.map_or(n, |cur| cur.max(n)));
+                }
+            }
+        }
+    }
+    let next = match max_num {
+        Some(n) => n + 1,
+        None => 50,
+    };
+    format!("SCA{:03}", next)
+}
+
+/// Suggests the next available `WSBxxx` code (starting at `WSB001`, then `WSB002`, ...).
+pub fn next_workbench_code(existing: &[Workbench]) -> String {
+    let mut max_num: u32 = 0;
+    for wb in existing {
+        let up = wb.code.trim().to_ascii_uppercase();
+        if let Some(rest) = up.strip_prefix("WSB") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = rest.parse::<u32>() {
+                    max_num = max_num.max(n);
+                }
+            }
+        }
+    }
+    format!("WSB{:03}", max_num + 1)
 }
 
 #[derive(Debug, Clone)]
@@ -434,8 +626,6 @@ pub struct Workbench {
     pub code: String,
     pub name: String,
     pub location_area: String,
-    pub default_model_id: Option<i64>,
-    pub default_model_code: Option<String>,
     pub total_units: i64,
     pub total_value_cents: i64,
     pub created_at: String,
@@ -454,6 +644,7 @@ pub struct WorkbenchStockItem {
     pub image_path: Option<String>,
     pub unit_cost_cents: i64,
     pub quantity: i64,
+    pub position: String,
 }
 
 impl WorkbenchStockItem {
@@ -494,8 +685,6 @@ pub struct ToolRequest {
     pub workbench_id: Option<i64>,
     pub workbench_code: Option<String>,
     pub workbench_name: Option<String>,
-    pub work_standard_id: Option<i64>,
-    pub work_standard_code: Option<String>,
     pub quantity: i64,
     pub estimated_unit_cost_cents: i64,
     pub priority: RequestPriority,
@@ -573,9 +762,6 @@ mod tests {
             name: "Test Jig".into(),
             category: ToolCategory::Jig,
             description: String::new(),
-            process: String::new(),
-            verification_status: String::new(),
-            evidence_source: String::new(),
             image_path: None,
             image_paths: vec![],
             unit_cost_cents: 1500,
@@ -598,5 +784,118 @@ mod tests {
 
         tool.central_qty = 3;
         assert_eq!(tool.alert_level(), None);
+    }
+
+    #[test]
+    fn test_central_and_workbench_position_format_and_parse() {
+        let cp = CentralPosition {
+            location: "sca050".into(),
+            drawer: 1,
+            column: 2,
+            line: 5,
+        };
+        let cp_norm = CentralPosition {
+            location: "SCA050".into(),
+            drawer: 1,
+            column: 2,
+            line: 5,
+        };
+        assert_eq!(cp.format_code(), "SCA050-01-02-05");
+        assert_eq!(
+            cp.describe(),
+            "Storage SCA050 • Drawer 1 • Column 2 • Line 5 (front to back)"
+        );
+        assert_eq!(CentralPosition::parse("SCA050-01-02-05"), Some(cp_norm.clone()));
+        assert_eq!(CentralPosition::parse("sca050-1-2-5"), Some(cp_norm));
+        assert_eq!(CentralPosition::parse("SCA050-01"), None);
+        assert_eq!(CentralPosition::parse("SCA050-00-02-05"), None);
+        assert_eq!(CentralPosition::parse("Rack A-01"), None);
+
+        let wp = WorkbenchPosition {
+            location: "wsb001".into(),
+            drawer: 2,
+        };
+        let wp_norm = WorkbenchPosition {
+            location: "WSB001".into(),
+            drawer: 2,
+        };
+        assert_eq!(wp.format_code(), "WSB001-02");
+        assert_eq!(wp.describe(), "Workbench WSB001 • Drawer 2");
+        assert_eq!(WorkbenchPosition::parse("WSB001-02"), Some(wp_norm));
+        // Must reject 4-part central coordinates and 3-part numeric suffixes
+        assert_eq!(WorkbenchPosition::parse("SCA050-01-02-05"), None);
+        assert_eq!(WorkbenchPosition::parse("SCA050-01-02"), None);
+        assert_eq!(WorkbenchPosition::parse("WSB001-00"), None);
+
+        let storages = vec![
+            CentralStorage {
+                id: 1,
+                code: "SCA050".into(),
+                name: "Central 50".into(),
+                location_area: String::new(),
+                tool_count: 0,
+                created_at: String::new(),
+            },
+            CentralStorage {
+                id: 2,
+                code: "SCA051".into(),
+                name: "Central 51".into(),
+                location_area: String::new(),
+                tool_count: 0,
+                created_at: String::new(),
+            },
+        ];
+        assert_eq!(next_central_storage_code(&[]), "SCA050");
+        assert_eq!(next_central_storage_code(&storages), "SCA052");
+
+        let benches = vec![Workbench {
+            id: 1,
+            code: "WSB001".into(),
+            name: "Bench 1".into(),
+            location_area: String::new(),
+            total_units: 0,
+            total_value_cents: 0,
+            created_at: String::new(),
+        }];
+        assert_eq!(next_workbench_code(&[]), "WSB001");
+        assert_eq!(next_workbench_code(&benches), "WSB002");
+    }
+
+    #[test]
+    fn test_exjig_parse_and_format() {
+        assert_eq!(parse_exjig_number("EXJIG001"), Some(1));
+        assert_eq!(parse_exjig_number("exjig12"), Some(12));
+        assert_eq!(parse_exjig_number("EXJIG1000"), Some(1000));
+        assert_eq!(parse_exjig_number("EXJIG000"), None);
+        assert_eq!(parse_exjig_number("EXJIG"), None);
+        assert_eq!(parse_exjig_number("EXJIG-01"), None);
+        assert_eq!(parse_exjig_number("JC4081"), None);
+
+        assert_eq!(format_exjig_code(1), "EXJIG001");
+        assert_eq!(format_exjig_code(12), "EXJIG012");
+        assert_eq!(format_exjig_code(999), "EXJIG999");
+        assert_eq!(format_exjig_code(1000), "EXJIG1000");
+    }
+
+    #[test]
+    fn test_parse_format_and_merge_comma_list() {
+        assert_eq!(
+            parse_comma_list(" AFP20001, awa20002; AFP20001 , Unassigned, None, N/A, -, \"BF-H190\"\nENF-V2 "),
+            vec!["AFP20001", "awa20002", "BF-H190", "ENF-V2"]
+        );
+        assert!(parse_comma_list("  , ; - , unassigned ").is_empty());
+        assert_eq!(
+            format_comma_list(&["WS-001".into(), "WS-002".into()]),
+            "WS-001, WS-002"
+        );
+        assert_eq!(
+            merge_comma_lists(
+                &["ENF-V2".into(), "BF-H190".into()],
+                &["bf-h190".into(), "GIF-HQ190".into()]
+            ),
+            vec!["ENF-V2", "BF-H190", "GIF-HQ190"]
+        );
+        assert!(contains_token_ci(&["ENF-V2".into(), "BF-H190".into()], "enf-v2"));
+        assert!(!contains_token_ci(&["ENF-V20".into()], "ENF-V2"));
     }
 }

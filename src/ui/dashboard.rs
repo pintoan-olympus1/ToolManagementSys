@@ -36,7 +36,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             .color(p.text_primary),
                     );
                     ui.label(
-                        RichText::new("Your catalog is currently empty. Add tools manually or load sample manufacturing data (Models, Work Standards 1-3, Jigs, Workbenches, and Low-Stock Alerts).")
+                        RichText::new("Your catalog is currently empty. Add tools manually (with comma-separated Work Standards & Models) or load sample manufacturing data.")
                             .size(14.0)
                             .color(p.text_secondary),
                     );

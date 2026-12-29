@@ -3,8 +3,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::{ConfirmDelete, JigsToolsApp};
 use crate::models::{
-    format_cents, parse_dollars_to_cents, RequestKind, RequestPriority, ToolCategory, ToolInput,
-    WorkStandardFilter,
+    contains_token_ci, format_cents, parse_comma_list, parse_dollars_to_cents, CentralPosition,
+    RequestKind, RequestPriority, ToolCategory, ToolInput, WorkStandardFilter,
 };
 use crate::ui;
 
@@ -24,6 +24,12 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui::primary_button(ui, "+ Add Tool / Jig").clicked() {
                 app.open_new_tool_modal();
+            }
+            if ui::compact_button(ui, "+ New EXJIG")
+                .on_hover_text("Add an unmarked jig with an auto-generated EXJIGxxx reference")
+                .clicked()
+            {
+                app.open_new_exjig_modal();
             }
             if ui::compact_button(ui, "Import...").clicked() {
                 app.open_import_modal();
@@ -59,7 +65,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
             ui.label(RichText::new("Search:").strong().color(p.text_primary));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.catalog_filter.search)
-                    .hint_text("Code, name, model, WS, process...")
+                    .hint_text("Code, name, model, WS...")
                     .desired_width(190.0),
             );
             if resp.changed() {
@@ -68,17 +74,11 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
 
             ui.separator();
             ui.label(RichText::new("Model:").strong().color(p.text_primary));
+            let all_models = collect_unique_sorted(app.all_tools.iter().flat_map(|t| t.models.iter()));
             let selected_model_label = app
                 .catalog_filter
-                .model_id
-                .and_then(|id| app.models.iter().find(|m| m.id == id))
-                .map(|m| {
-                    if m.code.eq_ignore_ascii_case(&m.name) {
-                        m.code.clone()
-                    } else {
-                        format!("{} - {}", m.code, m.name)
-                    }
-                })
+                .model
+                .clone()
                 .unwrap_or_else(|| "All Models".to_string());
 
             egui::ComboBox::from_id_salt("catalog_model_filter")
@@ -86,24 +86,24 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 .width(175.0)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_value(&mut app.catalog_filter.model_id, None, "All Models")
+                        .selectable_value(&mut app.catalog_filter.model, None, "All Models")
                         .clicked()
                     {
                         filter_changed = true;
                     }
-                    for m in &app.models {
-                        let label = if m.code.eq_ignore_ascii_case(&m.name) {
-                            m.code.clone()
-                        } else {
-                            format!("{} - {}", m.code, m.name)
-                        };
+                    for m in &all_models {
                         if ui
-                            .selectable_value(&mut app.catalog_filter.model_id, Some(m.id), label)
+                            .selectable_value(&mut app.catalog_filter.model, Some(m.clone()), m)
                             .clicked()
                         {
-                            // Clear selected WS if it does not belong to the newly chosen model
-                            if let Some(ws_id) = app.catalog_filter.work_standard.specific_id() {
-                                if !m.work_standard_ids.contains(&ws_id) {
+                            // Clear selected WS if no tool for this model has that WS
+                            if let Some(ws_code) = app.catalog_filter.work_standard.specific_code()
+                            {
+                                let ws_still_valid = app.all_tools.iter().any(|t| {
+                                    contains_token_ci(&t.models, m)
+                                        && contains_token_ci(&t.work_standards, ws_code)
+                                });
+                                if !ws_still_valid {
                                     app.catalog_filter.work_standard = WorkStandardFilter::All;
                                 }
                             }
@@ -113,7 +113,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     .all_tools
                                     .iter()
                                     .find(|t| t.id == tid)
-                                    .map(|t| t.models.iter().any(|tm| tm.model_id == m.id))
+                                    .map(|t| contains_token_ci(&t.models, m))
                                     .unwrap_or(false);
                                 if !matches_model {
                                     app.catalog_filter.tool_id = None;
@@ -125,37 +125,20 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 });
 
             ui.label(RichText::new("Work Standard:").strong().color(p.text_primary));
-            let allowed_ws: Vec<_> = if let Some(mid) = app.catalog_filter.model_id {
-                let model_ws_ids = app
-                    .models
+            let allowed_ws = collect_unique_sorted(
+                app.all_tools
                     .iter()
-                    .find(|m| m.id == mid)
-                    .map(|m| m.work_standard_ids.clone())
-                    .unwrap_or_default();
-                app.work_standards
-                    .iter()
-                    .filter(|ws| model_ws_ids.contains(&ws.id))
-                    .cloned()
-                    .collect()
-            } else {
-                app.work_standards.clone()
-            };
+                    .filter(|t| match &app.catalog_filter.model {
+                        Some(m) => contains_token_ci(&t.models, m),
+                        None => true,
+                    })
+                    .flat_map(|t| t.work_standards.iter()),
+            );
 
-            let selected_ws_label = match app.catalog_filter.work_standard {
+            let selected_ws_label = match &app.catalog_filter.work_standard {
                 WorkStandardFilter::All => "All Standards".to_string(),
                 WorkStandardFilter::Unassigned => "Unassigned (No WS)".to_string(),
-                WorkStandardFilter::Specific(id) => app
-                    .work_standards
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| {
-                        if w.code.eq_ignore_ascii_case(&w.title) {
-                            w.code.clone()
-                        } else {
-                            format!("{} - {}", w.code, w.title)
-                        }
-                    })
-                    .unwrap_or_else(|| "All Standards".to_string()),
+                WorkStandardFilter::Specific(code) => code.clone(),
             };
 
             egui::ComboBox::from_id_salt("catalog_ws_filter")
@@ -194,16 +177,11 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         filter_changed = true;
                     }
                     for ws in &allowed_ws {
-                        let label = if ws.code.eq_ignore_ascii_case(&ws.title) {
-                            ws.code.clone()
-                        } else {
-                            format!("{} - {}", ws.code, ws.title)
-                        };
                         if ui
                             .selectable_value(
                                 &mut app.catalog_filter.work_standard,
-                                WorkStandardFilter::Specific(ws.id),
-                                label,
+                                WorkStandardFilter::Specific(ws.clone()),
+                                ws,
                             )
                             .clicked()
                         {
@@ -212,11 +190,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                     .all_tools
                                     .iter()
                                     .find(|t| t.id == tid)
-                                    .map(|t| {
-                                        t.work_standards
-                                            .iter()
-                                            .any(|l| l.work_standard_id == ws.id)
-                                    })
+                                    .map(|t| contains_token_ci(&t.work_standards, ws))
                                     .unwrap_or(false);
                                 if !matches_ws {
                                     app.catalog_filter.tool_id = None;
@@ -232,18 +206,17 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 .all_tools
                 .iter()
                 .filter(|t| {
-                    if let Some(mid) = app.catalog_filter.model_id {
-                        if !t.models.iter().any(|m| m.model_id == mid) {
+                    if let Some(ref m) = app.catalog_filter.model {
+                        if !contains_token_ci(&t.models, m) {
                             return false;
                         }
                     }
-                    match app.catalog_filter.work_standard {
+                    match &app.catalog_filter.work_standard {
                         WorkStandardFilter::All => true,
                         WorkStandardFilter::Unassigned => t.work_standards.is_empty(),
-                        WorkStandardFilter::Specific(ws_id) => t
-                            .work_standards
-                            .iter()
-                            .any(|l| l.work_standard_id == ws_id),
+                        WorkStandardFilter::Specific(ws_code) => {
+                            contains_token_ci(&t.work_standards, ws_code)
+                        }
                     }
                 })
                 .map(|t| (t.id, format!("{} - {}", t.code, t.name)))
@@ -329,74 +302,6 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
         app.reload_all();
     }
 
-    // Highlighted Work Standard Kit Summary Banner when filtering by a specific Work Standard
-    if let Some(ws_id) = app.catalog_filter.work_standard.specific_id() {
-        if let Some(ws) = app.work_standards.iter().find(|w| w.id == ws_id) {
-            ui.add_space(8.0);
-            let linked_models: Vec<String> = app
-                .models
-                .iter()
-                .filter(|m| ws.model_ids.contains(&m.id))
-                .map(|m| m.code.clone())
-                .collect();
-
-            let mut kit_unit_cost: i64 = 0;
-            let mut all_ready_in_total = true;
-            for t in &app.filtered_tools {
-                let req_qty = t.required_qty_for_ws(ws_id).unwrap_or(1);
-                kit_unit_cost += t.unit_cost_cents * req_qty;
-                if t.total_qty() < req_qty {
-                    all_ready_in_total = false;
-                }
-            }
-
-            ui::highlight_frame(p.accent, p.bg_selected).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui::code_badge(ui, &ws.code);
-                    ui.label(
-                        RichText::new(&ws.title)
-                            .size(15.5)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    if !linked_models.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Models: {}", linked_models.join(", ")))
-                                .color(p.accent_text)
-                                .strong(),
-                        );
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("Tools Required: {}", app.filtered_tools.len()))
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(format!("Kit Cost: {}", format_cents(kit_unit_cost)))
-                            .strong()
-                            .color(p.success),
-                    );
-                    if all_ready_in_total {
-                        ui::alert_badge(ui, None);
-                    } else {
-                        let (bg, fg) = if p.dark_mode {
-                            (
-                                egui::Color32::from_rgb(127, 29, 29),
-                                egui::Color32::from_rgb(254, 226, 226),
-                            )
-                        } else {
-                            (
-                                egui::Color32::from_rgb(254, 226, 226),
-                                egui::Color32::from_rgb(153, 27, 27),
-                            )
-                        };
-                        ui::badge(ui, "Shortage in Kit", bg, fg);
-                    }
-                });
-            });
-        }
-    }
-
     ui.add_space(8.0);
 
     // Summary line
@@ -445,7 +350,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                 .column(Column::exact(92.0)) // Category
                 .column(Column::exact(155.0)) // Models
                 .column(Column::exact(140.0)) // Work Standards
-                .column(Column::exact(110.0)) // Central + Bin
+                .column(Column::exact(145.0)) // Central Position
                 .column(Column::exact(58.0)) // Bench
                 .column(Column::exact(56.0)) // Total
                 .column(Column::exact(88.0)) // Unit Cost
@@ -460,7 +365,7 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         "Category",
                         "Models",
                         "Work Standards",
-                        "Central (Bin)",
+                        "Central (Position)",
                         "Bench",
                         "Total",
                         "Unit Cost",
@@ -483,13 +388,8 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                         let code = tool.code.clone();
                         let name = tool.name.clone();
                         let cat = tool.category.as_str().to_string();
-                        let model_codes: Vec<String> =
-                            tool.models.iter().map(|m| m.model_code.clone()).collect();
-                        let ws_tags: Vec<String> = tool
-                            .work_standards
-                            .iter()
-                            .map(|l| format!("{} (x{})", l.work_standard_code, l.required_qty))
-                            .collect();
+                        let model_codes = tool.models.clone();
+                        let ws_tags = tool.work_standards.clone();
                         let central_qty = tool.central_qty;
                         let central_loc = tool.central_location.clone();
                         let wb_qty = tool.workbench_qty;
@@ -543,12 +443,23 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                                         .color(p.text_secondary),
                                 );
                             } else {
+                                let preview = if ws_tags.len() <= 2 {
+                                    ws_tags.join(", ")
+                                } else {
+                                    format!(
+                                        "{}, {} +{}",
+                                        ws_tags[0],
+                                        ws_tags[1],
+                                        ws_tags.len() - 2
+                                    )
+                                };
                                 ui.label(
-                                    RichText::new(ws_tags.join(", "))
+                                    RichText::new(preview)
                                         .size(13.5)
                                         .strong()
                                         .color(p.accent_text),
-                                );
+                                )
+                                .on_hover_text(ws_tags.join(", "));
                             }
                         });
                         row.col(|ui| {
@@ -557,7 +468,10 @@ pub fn render(app: &mut JigsToolsApp, ui: &mut egui::Ui) {
                             } else {
                                 format!("{} ({})", central_qty, central_loc)
                             };
-                            ui.label(RichText::new(c_str).color(p.text_primary));
+                            let lbl = ui.label(RichText::new(c_str).color(p.text_primary));
+                            if let Some(cp) = CentralPosition::parse(&central_loc) {
+                                lbl.on_hover_text(cp.describe());
+                            }
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(wb_qty.to_string()).color(p.text_primary));
@@ -785,12 +699,29 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         .num_columns(2)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label("Tool Code *:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut modal.code)
-                                    .hint_text("e.g. JIG-ALN-190")
-                                    .desired_width(250.0),
-                            );
+                            ui.label(if modal.editing_id.is_none() {
+                                "Tool Code:"
+                            } else {
+                                "Tool Code *:"
+                            });
+                            ui.horizontal(|ui| {
+                                let hint = if modal.editing_id.is_none() {
+                                    "Blank -> auto EXJIGxxx"
+                                } else {
+                                    "e.g. JIG-ALN-190"
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut modal.code)
+                                        .hint_text(hint)
+                                        .desired_width(168.0),
+                                );
+                                if ui::compact_button(ui, "Gen EXJIG")
+                                    .on_hover_text("Generate next sequential EXJIGxxx reference")
+                                    .clicked()
+                                {
+                                    modal.code = app.next_exjig_code();
+                                }
+                            });
                             ui.end_row();
 
                             ui.label("Tool Name *:");
@@ -816,6 +747,22 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                                 });
                             ui.end_row();
 
+                            ui.label("Work Standards:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.work_standards_text)
+                                    .hint_text("Comma-separated, e.g. AFP20001, AWA20002")
+                                    .desired_width(250.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Models:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut modal.models_text)
+                                    .hint_text("Comma-separated, e.g. ENF-V2, BF-H190")
+                                    .desired_width(250.0),
+                            );
+                            ui.end_row();
+
                             ui.label("Unit Cost ($):");
                             ui.add(
                                 egui::TextEdit::singleline(&mut modal.unit_cost_str)
@@ -829,12 +776,80 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                             );
                             ui.end_row();
 
-                            ui.label("Central Bin / Shelf:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut modal.central_location)
-                                    .hint_text("e.g. Rack A-01")
-                                    .desired_width(250.0),
-                            );
+                            ui.label("Central Position:");
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(
+                                        &mut modal.use_structured_location,
+                                        "Structured (Loc-Drw-Col-Line)",
+                                    );
+                                });
+                                if modal.use_structured_location {
+                                    ui.horizontal_wrapped(|ui| {
+                                        egui::ComboBox::from_id_salt("tool_modal_cs_pick")
+                                            .selected_text(if modal.loc_code.trim().is_empty() {
+                                                "Storage..."
+                                            } else {
+                                                modal.loc_code.trim()
+                                            })
+                                            .width(92.0)
+                                            .show_ui(ui, |ui| {
+                                                for cs in &app.central_storages {
+                                                    ui.selectable_value(
+                                                        &mut modal.loc_code,
+                                                        cs.code.clone(),
+                                                        format!("{} - {}", cs.code, cs.name),
+                                                    );
+                                                }
+                                            });
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut modal.loc_code)
+                                                .hint_text("SCA050")
+                                                .desired_width(68.0),
+                                        );
+                                        ui.label("Drw:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut modal.loc_drawer)
+                                                .range(1..=99),
+                                        );
+                                        ui.label("Col:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut modal.loc_column)
+                                                .range(1..=99),
+                                        );
+                                        ui.label("Line:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut modal.loc_line)
+                                                .range(1..=99),
+                                        );
+                                    });
+                                    let cp = CentralPosition {
+                                        location: modal.loc_code.clone(),
+                                        drawer: modal.loc_drawer,
+                                        column: modal.loc_column,
+                                        line: modal.loc_line,
+                                    };
+                                    let code_str = cp.format_code();
+                                    if !code_str.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  •  {}",
+                                                code_str,
+                                                cp.describe()
+                                            ))
+                                            .size(12.0)
+                                            .color(p.accent_text)
+                                            .strong(),
+                                        );
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut modal.central_location)
+                                            .hint_text("Optional custom text or leave blank")
+                                            .desired_width(250.0),
+                                    );
+                                }
+                            });
                             ui.end_row();
 
                             ui.label("Low-Stock Alert Qty:");
@@ -850,29 +865,6 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                                 );
                             });
                             ui.end_row();
-                            ui.label("Process:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut modal.process)
-                                    .hint_text("e.g. Repair / assembly")
-                                    .desired_width(250.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Verification Status:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut modal.verification_status)
-                                    .hint_text("e.g. Procedure association")
-                                    .desired_width(250.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Evidence Source:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut modal.evidence_source)
-                                    .hint_text("e.g. SM_BF-190 Assembly_E")
-                                    .desired_width(250.0),
-                            );
-                            ui.end_row();
                         });
 
                     ui.add_space(6.0);
@@ -885,84 +877,14 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                 });
             });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.columns(2, |cols| {
-                cols[0].label(
-                    RichText::new("Linked Work Standards (Reference & Required Qty)")
-                        .strong()
-                        .color(p.text_primary),
-                );
-                if app.work_standards.is_empty() {
-                    cols[0].label(
-                        RichText::new(
-                            "No Work Standards defined yet. Create them in 'Models & Standards'.",
-                        )
-                        .size(13.0)
-                        .color(p.text_secondary),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("tool_modal_ws_scroll")
-                        .max_height(135.0)
-                        .show(&mut cols[0], |ui| {
-                            for ws in &app.work_standards {
-                                let entry =
-                                    modal.ws_assignments.entry(ws.id).or_insert((false, 1));
-                                ui.horizontal(|ui| {
-                                    let ws_label = if ws.code.eq_ignore_ascii_case(&ws.title) {
-                                        ws.code.clone()
-                                    } else {
-                                        format!("{} - {}", ws.code, ws.title)
-                                    };
-                                    ui.checkbox(&mut entry.0, ws_label);
-                                    if entry.0 {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::DragValue::new(&mut entry.1)
-                                                        .range(1..=999),
-                                                );
-                                                ui.label("Qty:");
-                                            },
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                }
-
-                cols[1].label(
-                    RichText::new("Direct Linked Models")
-                        .strong()
-                        .color(p.text_primary),
-                );
-                if app.models.is_empty() {
-                    cols[1].label(
-                        RichText::new("No Models defined yet.")
-                            .size(13.0)
-                            .color(p.text_secondary),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("tool_modal_models_scroll")
-                        .max_height(135.0)
-                        .show(&mut cols[1], |ui| {
-                            for m in &app.models {
-                                let checked = modal.model_assignments.entry(m.id).or_insert(false);
-                                let m_label = if m.code.eq_ignore_ascii_case(&m.name) {
-                                    m.code.clone()
-                                } else {
-                                    format!("{} - {}", m.code, m.name)
-                                };
-                                ui.checkbox(checked, m_label);
-                            }
-                        });
-                }
-            });
-
             ui.add_space(10.0);
+            if modal.editing_id.is_none() && app.enabled_modules.label_printer {
+                ui.checkbox(
+                    &mut modal.open_in_printer_after_save,
+                    "Open in Label Printer (P-Touch) after creating",
+                );
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 let btn_label = if modal.receive_request_id.is_some() {
                     "Create Tool & Receive into Central"
@@ -1010,10 +932,20 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
     }
 
     if save_clicked {
-        if modal.code.trim().is_empty() {
-            app.notify_err("Tool Code is required.");
+        if modal.name.trim().is_empty() {
+            app.notify_err("Tool Name is required.");
             app.tool_modal = Some(modal);
             return;
+        }
+        if modal.code.trim().is_empty() {
+            if modal.editing_id.is_none() {
+                // Assign EXJIGxxx before finalizing images so files get the EXJIGxxx prefix
+                modal.code = app.next_exjig_code();
+            } else {
+                app.notify_err("Tool Code is required.");
+                app.tool_modal = Some(modal);
+                return;
+            }
         }
         let unit_cost_cents = match parse_dollars_to_cents(&modal.unit_cost_str) {
             Ok(c) => c,
@@ -1037,23 +969,26 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             }
         };
 
-        let links: Vec<(i64, i64)> = modal
-            .ws_assignments
-            .iter()
-            .filter_map(|(&ws_id, &(checked, qty))| {
-                if checked {
-                    Some((ws_id, qty.max(1)))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let work_standards = parse_comma_list(&modal.work_standards_text);
+        let models = parse_comma_list(&modal.models_text);
 
-        let model_ids: Vec<i64> = modal
-            .model_assignments
-            .iter()
-            .filter_map(|(&mid, &checked)| if checked { Some(mid) } else { None })
-            .collect();
+        let resolved_central_location = if modal.use_structured_location {
+            let loc = modal.loc_code.trim().to_ascii_uppercase();
+            if loc.is_empty() {
+                String::new()
+            } else {
+                let _ = app.db.ensure_central_storage_exists(&loc);
+                CentralPosition {
+                    location: loc,
+                    drawer: modal.loc_drawer,
+                    column: modal.loc_column,
+                    line: modal.loc_line,
+                }
+                .format_code()
+            }
+        } else {
+            modal.central_location.trim().to_string()
+        };
 
         let input = ToolInput {
             id: modal.editing_id,
@@ -1061,17 +996,14 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             name: modal.name.clone(),
             category: modal.category,
             description: modal.description.clone(),
-            process: modal.process.clone(),
-            verification_status: modal.verification_status.clone(),
-            evidence_source: modal.evidence_source.clone(),
             image_path: finalized_images.first().cloned(),
             image_paths: finalized_images.clone(),
             unit_cost_cents,
             central_qty: modal.central_qty,
-            central_location: modal.central_location.clone(),
+            central_location: resolved_central_location,
             min_central_qty: modal.min_central_qty,
-            work_standard_links: links,
-            model_ids,
+            work_standards,
+            models,
         };
 
         let res = if let Some(req_id) = modal.receive_request_id {
@@ -1098,6 +1030,9 @@ pub fn render_tool_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             Ok(msg) => {
                 app.notify_ok(msg);
                 app.reload_all();
+                if modal.editing_id.is_none() && modal.open_in_printer_after_save {
+                    app.jump_to_label_for_tool(&input.code, &input.name, &input.central_location);
+                }
             }
             Err(e) => {
                 modal.image_paths = finalized_images.clone();
@@ -1131,6 +1066,7 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
     let mut browse_clicked = false;
     let mut load_default_clicked = false;
     let mut import_clicked = false;
+    let mut reload_preview_path: Option<std::path::PathBuf> = None;
     let default_path = app.find_default_tooltable_xlsx();
 
     egui::Window::new("Import Tools (.xlsx / .csv)")
@@ -1221,7 +1157,7 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                     });
                     ui.label(
                         RichText::new(
-                            "Existing tools keep their current stock quantities, bins, unit costs, and images; metadata and Model/WS links are merged.",
+                            "Existing tools keep their current stock quantities, bins, unit costs, and images; metadata and comma-separated Models/WS are merged.",
                         )
                         .size(12.5)
                         .color(p.text_secondary),
@@ -1250,16 +1186,9 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                         .column(Column::exact(88.0))
                         .column(Column::exact(100.0))
                         .column(Column::exact(175.0))
-                        .column(Column::remainder().at_least(160.0))
-                        .column(Column::exact(120.0))
+                        .column(Column::remainder().at_least(180.0))
                         .header(28.0, |mut header| {
-                            for h in [
-                                "Reference",
-                                "Work Std",
-                                "Models",
-                                "Tool Name",
-                                "Process",
-                            ] {
+                            for h in ["Reference", "Work Std", "Models", "Tool Name"] {
                                 header.col(|ui| {
                                     ui.label(ui::strong_text(h).color(p.text_primary));
                                 });
@@ -1303,20 +1232,26 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
                                 row.col(|ui| {
                                     ui.label(RichText::new(&item.name).color(p.text_primary));
                                 });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&item.process).color(p.text_secondary),
-                                    );
-                                });
                             });
                         });
                 });
 
                 ui.add_space(8.0);
-                ui.checkbox(
-                    &mut modal.auto_link_images,
-                    "Auto-link matching images from Tool Images folder after import",
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut modal.auto_link_images,
+                        "Auto-link matching images from Tool Images folder after import",
+                    );
+                    if ui
+                        .checkbox(
+                            &mut modal.auto_generate_exjig,
+                            "Auto-generate EXJIGxxx for rows without Reference",
+                        )
+                        .changed()
+                    {
+                        reload_preview_path = modal.file_path.clone();
+                    }
+                });
             } else if modal.error.is_none() {
                 ui.label(
                     RichText::new("Select an Excel (.xlsx) file such as tooltable.xlsx to preview and import tools.")
@@ -1362,6 +1297,10 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
             app.load_import_preview(dp);
             return;
         }
+    } else if let Some(fp) = reload_preview_path {
+        app.import_modal = Some(modal);
+        app.load_import_preview(fp);
+        return;
     }
 
     if import_clicked {
@@ -1371,4 +1310,21 @@ pub fn render_import_modal(app: &mut JigsToolsApp, ctx: &egui::Context) {
     } else if keep_open {
         app.import_modal = Some(modal);
     }
+}
+
+fn collect_unique_sorted<'a>(iter: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in iter {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.sort_by_key(|s| s.to_ascii_lowercase());
+    out
 }

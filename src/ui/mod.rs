@@ -3,7 +3,6 @@ pub mod dashboard;
 pub mod printer;
 pub mod requests;
 pub mod settings;
-pub mod standards;
 pub mod storage;
 
 use std::sync::Arc;
@@ -654,11 +653,6 @@ fn semantic_neutral_colors(dark: bool) -> (Color32, Color32) {
 
 pub fn code_badge(ui: &mut egui::Ui, text: &str) {
     let (bg, fg) = semantic_info_colors(ui.visuals().dark_mode);
-    badge(ui, text, bg, fg);
-}
-
-pub fn neutral_badge(ui: &mut egui::Ui, text: &str) {
-    let (bg, fg) = semantic_neutral_colors(ui.visuals().dark_mode);
     badge(ui, text, bg, fg);
 }
 

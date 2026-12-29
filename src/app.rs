@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -11,12 +10,14 @@ use crate::excel_io::{self, ParsedToolImport};
 use crate::image_store::ImageStore;
 use crate::label_printer::{
     list_installed_windows_printers, JigLabelState, LabelFontFamily, LabelFontWeight,
-    LabelLineThickness, LabelTab, ReturnLabelFontSettings, ReturnLabelState, TextOnlyLabelState,
+    LabelLineThickness, LabelTab, PositionLabelState, PositionTier, ReturnLabelFontSettings,
+    ReturnLabelState, TextOnlyLabelState, MAX_PTOUCH_LENGTH_MM, MAX_PTOUCH_TAPE_MM,
+    MIN_PTOUCH_LENGTH_MM, MIN_PTOUCH_TAPE_MM,
 };
 use crate::models::{
-    cents_to_editable_string, DashboardStats, MovementType, ProductModel, RequestKind,
-    RequestPriority, StockMovement, Tool, ToolCategory, ToolFilter, ToolRequest, WorkStandard,
-    Workbench, WorkbenchStockItem,
+    cents_to_editable_string, format_comma_list, CentralPosition, CentralStorage, DashboardStats,
+    MovementType, RequestKind, RequestPriority, StockMovement, Tool, ToolCategory, ToolFilter,
+    ToolRequest, Workbench, WorkbenchStockItem,
 };
 use crate::ui;
 use crate::updater::{self, ReleaseInfo, UpdaterEvent, UpdaterUiState};
@@ -58,7 +59,6 @@ impl EnabledModules {
 pub enum AppTab {
     Dashboard,
     Catalog,
-    Standards,
     Storage,
     Requests,
 }
@@ -87,20 +87,21 @@ pub struct ToolModalState {
     pub name: String,
     pub category: ToolCategory,
     pub description: String,
-    pub process: String,
-    pub verification_status: String,
-    pub evidence_source: String,
     pub image_paths: Vec<String>,
     pub original_image_paths: Vec<String>,
     pub selected_image_idx: usize,
     pub unit_cost_str: String,
     pub central_qty: i64,
     pub central_location: String,
+    pub use_structured_location: bool,
+    pub loc_code: String,
+    pub loc_drawer: u32,
+    pub loc_column: u32,
+    pub loc_line: u32,
     pub min_central_qty: i64,
-    /// Map of work_standard_id -> (selected, required_qty)
-    pub ws_assignments: BTreeMap<i64, (bool, i64)>,
-    /// Map of model_id -> selected (direct tool_models link)
-    pub model_assignments: BTreeMap<i64, bool>,
+    pub work_standards_text: String,
+    pub models_text: String,
+    pub open_in_printer_after_save: bool,
 }
 
 pub struct ImportModalState {
@@ -108,24 +109,7 @@ pub struct ImportModalState {
     pub parsed: Option<ParsedToolImport>,
     pub error: Option<String>,
     pub auto_link_images: bool,
-}
-
-pub struct ModelModalState {
-    pub editing_id: Option<i64>,
-    pub code: String,
-    pub name: String,
-    pub description: String,
-    pub ws_selected: BTreeMap<i64, bool>,
-}
-
-pub struct WorkStandardModalState {
-    pub editing_id: Option<i64>,
-    pub code: String,
-    pub title: String,
-    pub description: String,
-    pub model_selected: BTreeMap<i64, bool>,
-    pub tool_assignments: BTreeMap<i64, (bool, i64)>,
-    pub tool_search: String,
+    pub auto_generate_exjig: bool,
 }
 
 pub struct WorkbenchModalState {
@@ -133,7 +117,22 @@ pub struct WorkbenchModalState {
     pub code: String,
     pub name: String,
     pub location_area: String,
-    pub default_model_id: Option<i64>,
+}
+
+pub struct CentralStorageModalState {
+    pub editing_id: Option<i64>,
+    pub code: String,
+    pub name: String,
+    pub location_area: String,
+}
+
+pub struct WorkbenchPositionModalState {
+    pub workbench_id: i64,
+    pub workbench_code: String,
+    pub tool_id: i64,
+    pub tool_code: String,
+    pub loc_code: String,
+    pub drawer: u32,
 }
 
 pub struct TransferFormState {
@@ -141,6 +140,8 @@ pub struct TransferFormState {
     pub tool_id: Option<i64>,
     pub from_workbench_id: Option<i64>,
     pub to_workbench_id: Option<i64>,
+    pub wb_loc_code: String,
+    pub wb_drawer: u32,
     pub quantity: i64,
     pub new_central_qty: i64,
     pub unit_cost_str: String,
@@ -155,6 +156,8 @@ impl Default for TransferFormState {
             tool_id: None,
             from_workbench_id: None,
             to_workbench_id: None,
+            wb_loc_code: String::new(),
+            wb_drawer: 0,
             quantity: 1,
             new_central_qty: 0,
             unit_cost_str: String::new(),
@@ -171,7 +174,6 @@ pub struct RequestModalState {
     pub new_tool_code: String,
     pub new_tool_name: String,
     pub workbench_id: Option<i64>,
-    pub work_standard_id: Option<i64>,
     pub quantity: i64,
     pub estimated_cost_str: String,
     pub priority: RequestPriority,
@@ -200,9 +202,8 @@ pub struct QuickRestockModalState {
 
 pub enum ConfirmDelete {
     Tool { id: i64, label: String },
-    Model { id: i64, label: String },
-    WorkStandard { id: i64, label: String },
     Workbench { id: i64, label: String },
+    CentralStorage { id: i64, label: String },
 }
 
 pub struct ImageGalleryModalState {
@@ -227,12 +228,14 @@ pub struct JigsToolsApp {
     pub return_label: ReturnLabelState,
     pub return_label_font: ReturnLabelFontSettings,
     pub jig_label: JigLabelState,
+    pub position_label: PositionLabelState,
     pub text_only_label: TextOnlyLabelState,
     pub printer_name_return: Option<String>,
     pub printer_name_jig: Option<String>,
     pub installed_printers: Vec<String>,
     pub printers_loaded: bool,
     pub jig_catalog_search: String,
+    pub pos_catalog_search: String,
     pub quick_reasons: Vec<(i64, String)>,
     pub new_quick_reason_input: String,
     pub manage_quick_reasons: bool,
@@ -247,8 +250,7 @@ pub struct JigsToolsApp {
 
     // Cached snapshots
     pub stats: DashboardStats,
-    pub models: Vec<ProductModel>,
-    pub work_standards: Vec<WorkStandard>,
+    pub central_storages: Vec<CentralStorage>,
     pub workbenches: Vec<Workbench>,
     pub all_tools: Vec<Tool>,
     pub filtered_tools: Vec<Tool>,
@@ -259,7 +261,6 @@ pub struct JigsToolsApp {
 
     // Filters & selection
     pub catalog_filter: ToolFilter,
-    pub selected_ws_id: Option<i64>,
     pub selected_workbench_id: Option<i64>,
     pub movement_filter_tool_id: Option<i64>,
     pub movement_filter_wb_id: Option<i64>,
@@ -269,9 +270,9 @@ pub struct JigsToolsApp {
     // Modals & forms
     pub tool_modal: Option<ToolModalState>,
     pub import_modal: Option<ImportModalState>,
-    pub model_modal: Option<ModelModalState>,
-    pub ws_modal: Option<WorkStandardModalState>,
+    pub central_storage_modal: Option<CentralStorageModalState>,
     pub workbench_modal: Option<WorkbenchModalState>,
+    pub wb_position_modal: Option<WorkbenchPositionModalState>,
     pub transfer_form: TransferFormState,
     pub request_modal: Option<RequestModalState>,
     pub receive_existing_modal: Option<ReceiveExistingModalState>,
@@ -346,6 +347,22 @@ impl JigsToolsApp {
         if let Ok(Some(v)) = db.get_setting("jig_label_show_qr") {
             jig_label.show_qr = v != "false";
         }
+        if let Ok(Some(v)) = db.get_setting("jig_label_tape_mm") {
+            if let Ok(parsed) = v.parse::<f32>() {
+                if parsed.is_finite() {
+                    jig_label.tape_height_mm =
+                        parsed.clamp(MIN_PTOUCH_TAPE_MM, MAX_PTOUCH_TAPE_MM);
+                }
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("jig_label_length_mm") {
+            if let Ok(parsed) = v.parse::<f32>() {
+                if parsed.is_finite() {
+                    jig_label.label_length_mm =
+                        parsed.clamp(MIN_PTOUCH_LENGTH_MM, MAX_PTOUCH_LENGTH_MM);
+                }
+            }
+        }
         let printer_name_return = db
             .get_setting("printer_name_return")
             .ok()
@@ -401,12 +418,14 @@ impl JigsToolsApp {
             return_label,
             return_label_font,
             jig_label,
+            position_label: PositionLabelState::default(),
             text_only_label: TextOnlyLabelState::default(),
             printer_name_return,
             printer_name_jig,
             installed_printers: Vec::new(),
             printers_loaded: false,
             jig_catalog_search: String::new(),
+            pos_catalog_search: String::new(),
             quick_reasons: Vec::new(),
             new_quick_reason_input: String::new(),
             manage_quick_reasons: false,
@@ -417,8 +436,7 @@ impl JigsToolsApp {
             updater_github_token,
             show_updater_token_config: false,
             stats: DashboardStats::default(),
-            models: Vec::new(),
-            work_standards: Vec::new(),
+            central_storages: Vec::new(),
             workbenches: Vec::new(),
             all_tools: Vec::new(),
             filtered_tools: Vec::new(),
@@ -427,7 +445,6 @@ impl JigsToolsApp {
             movements: Vec::new(),
             requests: Vec::new(),
             catalog_filter: ToolFilter::default(),
-            selected_ws_id: None,
             selected_workbench_id: None,
             movement_filter_tool_id: None,
             movement_filter_wb_id: None,
@@ -435,9 +452,9 @@ impl JigsToolsApp {
             requests_filter: RequestTabFilter::Active,
             tool_modal: None,
             import_modal: None,
-            model_modal: None,
-            ws_modal: None,
+            central_storage_modal: None,
             workbench_modal: None,
+            wb_position_modal: None,
             transfer_form: TransferFormState::default(),
             request_modal: None,
             receive_existing_modal: None,
@@ -497,6 +514,14 @@ impl JigsToolsApp {
             } else {
                 "false"
             },
+        );
+        let _ = self.db.set_setting(
+            "jig_label_tape_mm",
+            &format!("{:.1}", self.jig_label.clamped_tape_mm()),
+        );
+        let _ = self.db.set_setting(
+            "jig_label_length_mm",
+            &format!("{:.1}", self.jig_label.clamped_length_mm()),
         );
     }
 
@@ -701,8 +726,7 @@ impl JigsToolsApp {
 
     fn try_reload_all(&mut self) -> anyhow::Result<()> {
         self.stats = self.db.get_dashboard_stats()?;
-        self.models = self.db.list_models()?;
-        self.work_standards = self.db.list_work_standards()?;
+        self.central_storages = self.db.list_central_storages()?;
         self.workbenches = self.db.list_workbenches()?;
         self.all_tools = self.db.list_tools(&ToolFilter::default())?;
         self.filtered_tools = self.db.list_tools(&self.catalog_filter)?;
@@ -718,9 +742,6 @@ impl JigsToolsApp {
         self.quick_reasons = self.db.list_quick_reasons()?;
 
         // Keep selection defaults valid
-        if self.selected_ws_id.is_none() || !self.work_standards.iter().any(|w| Some(w.id) == self.selected_ws_id) {
-            self.selected_ws_id = self.work_standards.first().map(|w| w.id);
-        }
         if let Some(wb_id) = self.selected_workbench_id {
             if !self.workbenches.iter().any(|w| w.id == wb_id) {
                 self.selected_workbench_id = None;
@@ -733,6 +754,15 @@ impl JigsToolsApp {
         if self.transfer_form.to_workbench_id.is_none() {
             self.transfer_form.to_workbench_id = self.workbenches.first().map(|w| w.id);
         }
+        if self.transfer_form.wb_loc_code.trim().is_empty() {
+            if let Some(wb) = self
+                .transfer_form
+                .to_workbench_id
+                .and_then(|id| self.workbenches.iter().find(|w| w.id == id))
+            {
+                self.transfer_form.wb_loc_code = wb.code.clone();
+            }
+        }
         if self.transfer_form.from_workbench_id.is_none() {
             self.transfer_form.from_workbench_id = self.workbenches.first().map(|w| w.id);
         }
@@ -741,16 +771,18 @@ impl JigsToolsApp {
     }
 
     pub fn open_new_tool_modal(&mut self) {
-        let mut ws_assignments = BTreeMap::new();
-        for ws in &self.work_standards {
-            let preselected = self.catalog_filter.work_standard.specific_id() == Some(ws.id);
-            ws_assignments.insert(ws.id, (preselected, 1));
-        }
-        let mut model_assignments = BTreeMap::new();
-        for m in &self.models {
-            let preselected = self.catalog_filter.model_id == Some(m.id);
-            model_assignments.insert(m.id, preselected);
-        }
+        let work_standards_text = self
+            .catalog_filter
+            .work_standard
+            .specific_code()
+            .unwrap_or("")
+            .to_string();
+        let models_text = self.catalog_filter.model.clone().unwrap_or_default();
+        let default_loc = self
+            .central_storages
+            .first()
+            .map(|c| c.code.clone())
+            .unwrap_or_else(|| "SCA050".to_string());
         self.tool_modal = Some(ToolModalState {
             editing_id: None,
             receive_request_id: None,
@@ -759,39 +791,75 @@ impl JigsToolsApp {
             name: String::new(),
             category: ToolCategory::Jig,
             description: String::new(),
-            process: String::new(),
-            verification_status: String::new(),
-            evidence_source: String::new(),
             image_paths: Vec::new(),
             original_image_paths: Vec::new(),
             selected_image_idx: 0,
             unit_cost_str: "0.00".into(),
             central_qty: 1,
             central_location: String::new(),
+            use_structured_location: true,
+            loc_code: default_loc,
+            loc_drawer: 1,
+            loc_column: 1,
+            loc_line: 1,
             min_central_qty: 1,
-            ws_assignments,
-            model_assignments,
+            work_standards_text,
+            models_text,
+            open_in_printer_after_save: false,
         });
     }
 
+    pub fn next_exjig_code(&self) -> String {
+        self.db
+            .peek_next_exjig_code()
+            .unwrap_or_else(|_| "EXJIG001".to_string())
+    }
+
+    pub fn open_new_exjig_modal(&mut self) {
+        self.open_new_tool_modal();
+        let next_code = self.next_exjig_code();
+        let open_printer = self.enabled_modules.label_printer;
+        if let Some(ref mut modal) = self.tool_modal {
+            modal.code = next_code;
+            modal.category = ToolCategory::Jig;
+            modal.central_qty = 1;
+            modal.open_in_printer_after_save = open_printer;
+        }
+    }
+
+    pub fn jump_to_label_for_tool(&mut self, code: &str, name: &str, central_location: &str) {
+        self.jig_label.code = code.to_string();
+        self.jig_label.name = name.to_string();
+        self.position_label.code = code.to_string();
+        self.position_label.name = name.to_string();
+        if let Some(cp) = CentralPosition::parse(central_location) {
+            self.position_label.tier = PositionTier::Central;
+            self.position_label.location = cp.location;
+            self.position_label.drawer = cp.drawer;
+            self.position_label.column = cp.column;
+            self.position_label.line = cp.line;
+            self.label_tab = LabelTab::PositionLabel;
+        } else {
+            self.label_tab = LabelTab::JigLabel;
+        }
+        if self.enabled_modules.label_printer {
+            self.viewing_settings = false;
+            self.active_module = ActiveModule::LabelPrinter;
+        }
+    }
+
     pub fn open_edit_tool_modal(&mut self, tool: &Tool) {
-        let mut ws_assignments = BTreeMap::new();
-        for ws in &self.work_standards {
-            if let Some(link) = tool
-                .work_standards
-                .iter()
-                .find(|l| l.work_standard_id == ws.id)
-            {
-                ws_assignments.insert(ws.id, (true, link.required_qty));
+        let default_loc = self
+            .central_storages
+            .first()
+            .map(|c| c.code.clone())
+            .unwrap_or_else(|| "SCA050".to_string());
+        let (use_structured_location, loc_code, loc_drawer, loc_column, loc_line) =
+            if let Some(cp) = CentralPosition::parse(&tool.central_location) {
+                (true, cp.location, cp.drawer, cp.column, cp.line)
             } else {
-                ws_assignments.insert(ws.id, (false, 1));
-            }
-        }
-        let mut model_assignments = BTreeMap::new();
-        for m in &self.models {
-            let linked = tool.models.iter().any(|tm| tm.model_id == m.id);
-            model_assignments.insert(m.id, linked);
-        }
+                (false, default_loc, 1, 1, 1)
+            };
         self.tool_modal = Some(ToolModalState {
             editing_id: Some(tool.id),
             receive_request_id: None,
@@ -800,31 +868,30 @@ impl JigsToolsApp {
             name: tool.name.clone(),
             category: tool.category,
             description: tool.description.clone(),
-            process: tool.process.clone(),
-            verification_status: tool.verification_status.clone(),
-            evidence_source: tool.evidence_source.clone(),
             image_paths: tool.image_paths.clone(),
             original_image_paths: tool.image_paths.clone(),
             selected_image_idx: 0,
             unit_cost_str: cents_to_editable_string(tool.unit_cost_cents),
             central_qty: tool.central_qty,
             central_location: tool.central_location.clone(),
+            use_structured_location,
+            loc_code,
+            loc_drawer,
+            loc_column,
+            loc_line,
             min_central_qty: tool.min_central_qty,
-            ws_assignments,
-            model_assignments,
+            work_standards_text: format_comma_list(&tool.work_standards),
+            models_text: format_comma_list(&tool.models),
+            open_in_printer_after_save: false,
         });
     }
 
     pub fn open_receive_new_tool_modal(&mut self, req: &ToolRequest) {
-        let mut ws_assignments = BTreeMap::new();
-        for ws in &self.work_standards {
-            let preselected = req.work_standard_id == Some(ws.id);
-            ws_assignments.insert(ws.id, (preselected, 1));
-        }
-        let mut model_assignments = BTreeMap::new();
-        for m in &self.models {
-            model_assignments.insert(m.id, false);
-        }
+        let default_loc = self
+            .central_storages
+            .first()
+            .map(|c| c.code.clone())
+            .unwrap_or_else(|| "SCA050".to_string());
         self.tool_modal = Some(ToolModalState {
             editing_id: None,
             receive_request_id: Some(req.id),
@@ -833,18 +900,21 @@ impl JigsToolsApp {
             name: req.new_tool_name.clone().unwrap_or_default(),
             category: ToolCategory::Jig,
             description: req.requester_note.clone(),
-            process: String::new(),
-            verification_status: String::new(),
-            evidence_source: String::new(),
             image_paths: Vec::new(),
             original_image_paths: Vec::new(),
             selected_image_idx: 0,
             unit_cost_str: cents_to_editable_string(req.estimated_unit_cost_cents),
             central_qty: req.quantity,
             central_location: String::new(),
+            use_structured_location: true,
+            loc_code: default_loc,
+            loc_drawer: 1,
+            loc_column: 1,
+            loc_line: 1,
             min_central_qty: 1,
-            ws_assignments,
-            model_assignments,
+            work_standards_text: String::new(),
+            models_text: String::new(),
+            open_in_printer_after_save: false,
         });
     }
 
@@ -867,9 +937,11 @@ impl JigsToolsApp {
             parsed: None,
             error: None,
             auto_link_images: true,
+            auto_generate_exjig: true,
         };
         if let Some(default_path) = self.find_default_tooltable_xlsx() {
-            match excel_io::parse_tool_table_xlsx(&default_path) {
+            let start_seq = self.db.peek_next_exjig_seq().ok();
+            match excel_io::parse_tool_table_file_with_options(&default_path, start_seq) {
                 Ok(parsed) => {
                     state.file_path = Some(default_path);
                     state.parsed = Some(parsed);
@@ -884,18 +956,24 @@ impl JigsToolsApp {
     }
 
     pub fn load_import_preview(&mut self, path: PathBuf) {
-        let auto_link = self
+        let (auto_link, auto_exjig) = self
             .import_modal
             .as_ref()
-            .map(|m| m.auto_link_images)
-            .unwrap_or(true);
-        match excel_io::parse_tool_table_file(&path) {
+            .map(|m| (m.auto_link_images, m.auto_generate_exjig))
+            .unwrap_or((true, true));
+        let start_seq = if auto_exjig {
+            self.db.peek_next_exjig_seq().ok()
+        } else {
+            None
+        };
+        match excel_io::parse_tool_table_file_with_options(&path, start_seq) {
             Ok(parsed) => {
                 self.import_modal = Some(ImportModalState {
                     file_path: Some(path),
                     parsed: Some(parsed),
                     error: None,
                     auto_link_images: auto_link,
+                    auto_generate_exjig: auto_exjig,
                 });
             }
             Err(e) => {
@@ -904,6 +982,7 @@ impl JigsToolsApp {
                     parsed: None,
                     error: Some(e.to_string()),
                     auto_link_images: auto_link,
+                    auto_generate_exjig: auto_exjig,
                 });
             }
         }
@@ -941,12 +1020,10 @@ impl JigsToolsApp {
                     String::new()
                 };
                 self.notify_ok(format!(
-                    "Imported {}: {} new tool(s), {} updated, {} new model(s), {} new work standard(s){}.",
+                    "Imported {}: {} new tool(s), {} updated{}.",
                     parsed.sheet_name,
                     summary.tools_created,
                     summary.tools_updated,
-                    summary.models_created,
-                    summary.work_standards_created,
                     img_note
                 ));
             }
@@ -1002,7 +1079,6 @@ impl JigsToolsApp {
             new_tool_code: String::new(),
             new_tool_name: String::new(),
             workbench_id: workbench_id.or_else(|| self.workbenches.first().map(|w| w.id)),
-            work_standard_id: self.catalog_filter.work_standard.specific_id(),
             quantity: suggested_qty.unwrap_or(1).max(1),
             estimated_cost_str: est_cost,
             priority,
@@ -1064,6 +1140,15 @@ impl JigsToolsApp {
         self.transfer_form.notes = String::new();
         if self.transfer_form.to_workbench_id.is_none() {
             self.transfer_form.to_workbench_id = self.workbenches.first().map(|w| w.id);
+        }
+        if self.transfer_form.wb_loc_code.trim().is_empty() {
+            if let Some(wb) = self
+                .transfer_form
+                .to_workbench_id
+                .and_then(|id| self.workbenches.iter().find(|w| w.id == id))
+            {
+                self.transfer_form.wb_loc_code = wb.code.clone();
+            }
         }
         self.viewing_settings = false;
         self.active_tab = AppTab::Storage;
@@ -1196,7 +1281,6 @@ impl JigsToolsApp {
                                 },
                             ),
                             (AppTab::Catalog, "Catalog", None),
-                            (AppTab::Standards, "Standards", None),
                             (AppTab::Storage, "Storage", None),
                             (
                                 AppTab::Requests,
@@ -1547,9 +1631,8 @@ impl JigsToolsApp {
 
         let label = match &confirm {
             ConfirmDelete::Tool { label, .. }
-            | ConfirmDelete::Model { label, .. }
-            | ConfirmDelete::WorkStandard { label, .. }
-            | ConfirmDelete::Workbench { label, .. } => label.clone(),
+            | ConfirmDelete::Workbench { label, .. }
+            | ConfirmDelete::CentralStorage { label, .. } => label.clone(),
         };
 
         let mut keep_open = true;
@@ -1602,9 +1685,8 @@ impl JigsToolsApp {
                     }
                     r
                 }
-                ConfirmDelete::Model { id, .. } => self.db.delete_model(id),
-                ConfirmDelete::WorkStandard { id, .. } => self.db.delete_work_standard(id),
                 ConfirmDelete::Workbench { id, .. } => self.db.delete_workbench(id),
+                ConfirmDelete::CentralStorage { id, .. } => self.db.delete_central_storage(id),
             };
             match res {
                 Ok(()) => {
@@ -1643,7 +1725,6 @@ impl eframe::App for JigsToolsApp {
                         ActiveModule::ToolsManagement => match self.active_tab {
                             AppTab::Dashboard => ui::dashboard::render(self, ui),
                             AppTab::Catalog => ui::catalog::render(self, ui),
-                            AppTab::Standards => ui::standards::render(self, ui),
                             AppTab::Storage => ui::storage::render(self, ui),
                             AppTab::Requests => ui::requests::render(self, ui),
                         },

@@ -27,11 +27,153 @@ pub fn today_label_date() -> String {
     Local::now().format("%Y-%b-%d").to_string()
 }
 
+use crate::models::{CentralPosition, WorkbenchPosition};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelTab {
     ReturnLabel,
     JigLabel,
+    PositionLabel,
     TextOnly,
+}
+
+pub const DEFAULT_PTOUCH_TAPE_MM: f32 = 18.0;
+pub const DEFAULT_PTOUCH_LENGTH_MM: f32 = 35.0;
+pub const MIN_PTOUCH_TAPE_MM: f32 = 6.0;
+pub const MAX_PTOUCH_TAPE_MM: f32 = 60.0;
+pub const MIN_PTOUCH_LENGTH_MM: f32 = 15.0;
+pub const MAX_PTOUCH_LENGTH_MM: f32 = 150.0;
+
+pub fn format_mm_value(mm: f32) -> String {
+    if (mm - mm.round()).abs() < 0.05 {
+        format!("{}", mm.round() as i32)
+    } else {
+        format!("{:.1}", mm)
+    }
+}
+
+impl LabelTab {
+    pub fn is_ptouch(self) -> bool {
+        matches!(self, LabelTab::JigLabel | LabelTab::PositionLabel)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionTier {
+    Central,
+    Workbench,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionQrMode {
+    ToolReference,
+    PositionCode,
+    ReferenceAndPosition,
+}
+
+impl PositionQrMode {
+    pub const ALL: &'static [PositionQrMode] = &[
+        PositionQrMode::ToolReference,
+        PositionQrMode::PositionCode,
+        PositionQrMode::ReferenceAndPosition,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PositionQrMode::ToolReference => "Tool Reference",
+            PositionQrMode::PositionCode => "Position Coordinate",
+            PositionQrMode::ReferenceAndPosition => "Reference | Position",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PositionLabelState {
+    pub tier: PositionTier,
+    pub code: String,
+    pub name: String,
+    pub location: String,
+    pub drawer: u32,
+    pub column: u32,
+    pub line: u32,
+    pub qr_mode: PositionQrMode,
+}
+
+impl Default for PositionLabelState {
+    fn default() -> Self {
+        Self {
+            tier: PositionTier::Central,
+            code: "JC4081".to_string(),
+            name: "Spirale / Coil Pipe".to_string(),
+            location: "SCA050".to_string(),
+            drawer: 1,
+            column: 2,
+            line: 5,
+            qr_mode: PositionQrMode::ToolReference,
+        }
+    }
+}
+
+impl PositionLabelState {
+    pub fn formatted_position(&self) -> String {
+        match self.tier {
+            PositionTier::Central => CentralPosition {
+                location: self.location.clone(),
+                drawer: self.drawer.max(1),
+                column: self.column.max(1),
+                line: self.line.max(1),
+            }
+            .format_code(),
+            PositionTier::Workbench => WorkbenchPosition {
+                location: self.location.clone(),
+                drawer: self.drawer.max(1),
+            }
+            .format_code(),
+        }
+    }
+
+    pub fn describe_position(&self) -> String {
+        match self.tier {
+            PositionTier::Central => CentralPosition {
+                location: self.location.clone(),
+                drawer: self.drawer.max(1),
+                column: self.column.max(1),
+                line: self.line.max(1),
+            }
+            .describe(),
+            PositionTier::Workbench => WorkbenchPosition {
+                location: self.location.clone(),
+                drawer: self.drawer.max(1),
+            }
+            .describe(),
+        }
+    }
+
+    pub fn qr_payload(&self) -> String {
+        let code = self.code.trim();
+        let pos = self.formatted_position();
+        match self.qr_mode {
+            PositionQrMode::ToolReference => {
+                if !code.is_empty() {
+                    code.to_string()
+                } else {
+                    pos
+                }
+            }
+            PositionQrMode::PositionCode => {
+                if !pos.is_empty() {
+                    pos
+                } else {
+                    code.to_string()
+                }
+            }
+            PositionQrMode::ReferenceAndPosition => match (!code.is_empty(), !pos.is_empty()) {
+                (true, true) => format!("{}|{}", code, pos),
+                (true, false) => code.to_string(),
+                (false, _) => pos,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +181,7 @@ pub enum PrintOutcome {
     SentToPrinter {
         copies: u16,
         printer_name: Option<String>,
+        driver_size_warning: Option<String>,
     },
     Cancelled,
 }
@@ -53,6 +196,78 @@ pub struct LabelPrintRect {
 
 pub fn mm_to_px(mm: f32, dpi: i32) -> i32 {
     ((mm * dpi as f32) / 25.4).round() as i32
+}
+
+pub fn px_to_mm(px: i32, dpi: i32) -> f32 {
+    (px as f32 * 25.4) / dpi.max(1) as f32
+}
+
+/// Converts millimeters to Win32 `DEVMODEW` units (tenths of a millimeter).
+pub fn mm_to_tenths_mm(mm: f32) -> i16 {
+    (mm.max(1.0) * 10.0)
+        .round()
+        .clamp(10.0, i16::MAX as f32) as i16
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevNamesOffsets {
+    pub w_driver_offset: u16,
+    pub w_device_offset: u16,
+    pub w_output_offset: u16,
+    pub w_default: u16,
+}
+
+/// Builds the UTF-16 string payload and `u16` offsets for a Win32 `DEVNAMES` structure
+/// (which starts with 4 `u16` fields = 8 bytes).
+pub fn build_devnames_layout(driver: &str, device: &str, output: &str) -> (DevNamesOffsets, Vec<u16>) {
+    let header_units: usize = 4; // size_of::<DEVNAMES>() / size_of::<u16>()
+    let driver_u16: Vec<u16> = driver.encode_utf16().chain(std::iter::once(0)).collect();
+    let device_u16: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+    let output_u16: Vec<u16> = output.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let w_driver_offset = header_units as u16;
+    let w_device_offset = w_driver_offset + driver_u16.len() as u16;
+    let w_output_offset = w_device_offset + device_u16.len() as u16;
+
+    let mut payload = Vec::with_capacity(driver_u16.len() + device_u16.len() + output_u16.len());
+    payload.extend_from_slice(&driver_u16);
+    payload.extend_from_slice(&device_u16);
+    payload.extend_from_slice(&output_u16);
+
+    (
+        DevNamesOffsets {
+            w_driver_offset,
+            w_device_offset,
+            w_output_offset,
+            w_default: 0,
+        },
+        payload,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevModePaperSpec {
+    /// Short/feed tape width in tenths of mm (e.g. `180` = `18.0mm`).
+    pub width_tenths_mm: i16,
+    /// Feed cut length in tenths of mm (e.g. `350` = `35.0mm`).
+    pub length_tenths_mm: i16,
+    /// `true` = Landscape (content runs lengthwise on tape), `false` = Portrait (rotated 90°).
+    pub landscape: bool,
+}
+
+pub fn compute_devmode_paper_spec(tab: LabelTab, jig: &JigLabelState) -> DevModePaperSpec {
+    match tab {
+        LabelTab::JigLabel | LabelTab::PositionLabel => DevModePaperSpec {
+            width_tenths_mm: mm_to_tenths_mm(jig.clamped_tape_mm()),
+            length_tenths_mm: mm_to_tenths_mm(jig.clamped_length_mm()),
+            landscape: !jig.rotate_90,
+        },
+        LabelTab::ReturnLabel | LabelTab::TextOnly => DevModePaperSpec {
+            width_tenths_mm: mm_to_tenths_mm(30.0),
+            length_tenths_mm: mm_to_tenths_mm(80.0),
+            landscape: true,
+        },
+    }
 }
 
 /// Computes the physical target rectangle for a `width_mm × height_mm` label on the selected printer page.
@@ -108,13 +323,56 @@ pub struct JigLabelState {
     pub code: String,
     /// Jig / tool name printed horizontally along the top row.
     pub name: String,
+    /// P-Touch tape width / label height in mm (default: 18mm). Shared with Position Label.
+    pub tape_height_mm: f32,
+    /// P-Touch label cut length in mm (default: 35mm). Shared with Position Label.
+    pub label_length_mm: f32,
     pub font_family: LabelFontFamily,
     pub weight: LabelFontWeight,
     pub size_scale: f32,
-    /// Rotates printed output 90° clockwise for vertical 18mm P-Touch Cube tape feeding.
-    /// UI preview and Print Preview always remain horizontal (`35×18mm`).
+    /// Rotates printed output 90° clockwise for vertical P-Touch Cube tape feeding.
+    /// UI preview and Print Preview always remain horizontal (`length × tape`).
     pub rotate_90: bool,
     pub show_qr: bool,
+}
+
+impl JigLabelState {
+    pub fn clamped_tape_mm(&self) -> f32 {
+        if self.tape_height_mm.is_finite() {
+            self.tape_height_mm
+                .clamp(MIN_PTOUCH_TAPE_MM, MAX_PTOUCH_TAPE_MM)
+        } else {
+            DEFAULT_PTOUCH_TAPE_MM
+        }
+    }
+
+    pub fn clamped_length_mm(&self) -> f32 {
+        if self.label_length_mm.is_finite() {
+            self.label_length_mm
+                .clamp(MIN_PTOUCH_LENGTH_MM, MAX_PTOUCH_LENGTH_MM)
+        } else {
+            DEFAULT_PTOUCH_LENGTH_MM
+        }
+    }
+
+    /// Formats the configured P-Touch dimensions as `"<tape>×<length>mm"` (e.g. `"18×35mm"`).
+    pub fn format_dims(&self) -> String {
+        format!(
+            "{}×{}mm",
+            format_mm_value(self.clamped_tape_mm()),
+            format_mm_value(self.clamped_length_mm())
+        )
+    }
+
+    pub fn is_default_dims(&self) -> bool {
+        (self.clamped_tape_mm() - DEFAULT_PTOUCH_TAPE_MM).abs() < 0.05
+            && (self.clamped_length_mm() - DEFAULT_PTOUCH_LENGTH_MM).abs() < 0.05
+    }
+
+    pub fn reset_dimensions(&mut self) {
+        self.tape_height_mm = DEFAULT_PTOUCH_TAPE_MM;
+        self.label_length_mm = DEFAULT_PTOUCH_LENGTH_MM;
+    }
 }
 
 impl Default for JigLabelState {
@@ -122,6 +380,8 @@ impl Default for JigLabelState {
         Self {
             code: "JC4081".to_string(),
             name: "Spirale / Coil Pipe".to_string(),
+            tape_height_mm: DEFAULT_PTOUCH_TAPE_MM,
+            label_length_mm: DEFAULT_PTOUCH_LENGTH_MM,
             font_family: LabelFontFamily::Arial,
             weight: LabelFontWeight::Bold,
             size_scale: 1.0,
@@ -500,14 +760,16 @@ impl Default for TextOnlyLabelState {
 }
 
 /// Opens the native Windows Print Dialog (`PrintDlgW`) directly inside the application
-/// and renders the label (`80×30mm` Return/Text Only or `35×18mm` Jig Label) using hardware-DPI
-/// Win32 GDI vector graphics and TrueType fonts. Pre-selects `preferred_printer` if provided.
+/// and renders the label (`80×30mm` Return/Text Only or configurable P-Touch Jig/Position label,
+/// default `18×35mm`) using hardware-DPI Win32 GDI vector graphics and TrueType fonts.
+/// Pre-selects `preferred_printer` if provided.
 #[cfg(windows)]
 pub fn print_label_native_dialog(
     tab: LabelTab,
     ret: &ReturnLabelState,
     ret_font: &ReturnLabelFontSettings,
     jig: &JigLabelState,
+    pos_lbl: &PositionLabelState,
     txt: &TextOnlyLabelState,
     preferred_printer: Option<&str>,
 ) -> Result<PrintOutcome> {
@@ -516,12 +778,18 @@ pub fn print_label_native_dialog(
     use windows_sys::Win32::Foundation::{GlobalFree, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-        FillRect, GetDeviceCaps, GetStockObject, LineTo, MoveToEx, Rectangle, SelectObject,
-        SetBkMode, SetGraphicsMode, SetTextColor, SetWorldTransform, CLEARTYPE_QUALITY,
-        DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+        FillRect, GetDeviceCaps, GetStockObject, LineTo, MoveToEx, Rectangle, ResetDCW,
+        SelectObject, SetBkMode, SetGraphicsMode, SetTextColor, SetWorldTransform,
+        CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEVMODEW, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
+        DMPAPER_USER, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
+        DM_PAPERWIDTH, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
         DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, GM_ADVANCED, GM_COMPATIBLE, HDC, HFONT,
         HOLLOW_BRUSH, HORZRES, LOGFONTW, LOGPIXELSX, LOGPIXELSY, NONANTIALIASED_QUALITY, PS_SOLID,
         TRANSPARENT, VERTRES, XFORM,
+    };
+    use windows_sys::Win32::Graphics::Printing::{
+        ClosePrinter, DocumentPropertiesW, GetPrinterW, OpenPrinterW, PRINTER_HANDLE,
+        PRINTER_INFO_2W,
     };
     use windows_sys::Win32::Storage::Xps::{EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
@@ -531,18 +799,160 @@ pub fn print_label_native_dialog(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
+    unsafe fn patch_devmode_paper(dm: &mut DEVMODEW, spec: DevModePaperSpec) {
+        dm.Anonymous1.Anonymous1.dmOrientation = if spec.landscape {
+            DMORIENT_LANDSCAPE as i16
+        } else {
+            DMORIENT_PORTRAIT as i16
+        };
+        dm.Anonymous1.Anonymous1.dmPaperSize = DMPAPER_USER as i16;
+        dm.Anonymous1.Anonymous1.dmPaperWidth = spec.width_tenths_mm;
+        dm.Anonymous1.Anonymous1.dmPaperLength = spec.length_tenths_mm;
+        dm.dmFields |= DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
+    }
+
+    /// Allocates and validates a full `DEVMODEW` (preserving driver-private `dmDriverExtra`)
+    /// with the requested paper width, cut length, and orientation for `printer_name`.
+    unsafe fn build_devmode_for_printer(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        printer_name: &str,
+        spec: DevModePaperSpec,
+    ) -> *mut c_void {
+        let trimmed = printer_name.trim();
+        if trimmed.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut wide_name: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut h_printer = PRINTER_HANDLE {
+            Value: std::ptr::null_mut(),
+        };
+        if OpenPrinterW(wide_name.as_mut_ptr(), &mut h_printer, std::ptr::null()) == 0
+            || h_printer.Value.is_null()
+        {
+            return std::ptr::null_mut();
+        }
+
+        let needed = DocumentPropertiesW(
+            hwnd,
+            h_printer,
+            wide_name.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
+        );
+        if needed <= 0 || (needed as usize) < std::mem::size_of::<DEVMODEW>() {
+            ClosePrinter(h_printer);
+            return std::ptr::null_mut();
+        }
+
+        let hmem = GlobalAlloc(GHND, needed as usize);
+        if hmem.is_null() {
+            ClosePrinter(h_printer);
+            return std::ptr::null_mut();
+        }
+        let dm_ptr = GlobalLock(hmem) as *mut DEVMODEW;
+        if dm_ptr.is_null() {
+            GlobalFree(hmem);
+            ClosePrinter(h_printer);
+            return std::ptr::null_mut();
+        }
+
+        let fetch_rc = DocumentPropertiesW(
+            hwnd,
+            h_printer,
+            wide_name.as_mut_ptr(),
+            dm_ptr,
+            std::ptr::null(),
+            DM_OUT_BUFFER,
+        );
+        if fetch_rc < 0 {
+            GlobalUnlock(hmem);
+            GlobalFree(hmem);
+            ClosePrinter(h_printer);
+            return std::ptr::null_mut();
+        }
+
+        patch_devmode_paper(&mut *dm_ptr, spec);
+
+        // Let the driver validate and sync private dmDriverExtra fields (e.g. Brother P-Touch tape length)
+        let _ = DocumentPropertiesW(
+            hwnd,
+            h_printer,
+            wide_name.as_mut_ptr(),
+            dm_ptr,
+            dm_ptr,
+            DM_IN_BUFFER | DM_OUT_BUFFER,
+        );
+
+        GlobalUnlock(hmem);
+        ClosePrinter(h_printer);
+        hmem
+    }
+
+    unsafe fn page_matches_expected_mm(
+        page_w_px: i32,
+        page_h_px: i32,
+        dpi_x: i32,
+        dpi_y: i32,
+        expected_w_mm: f32,
+        expected_h_mm: f32,
+    ) -> bool {
+        let actual_w_mm = px_to_mm(page_w_px, dpi_x);
+        let actual_h_mm = px_to_mm(page_h_px, dpi_y);
+        let w_ok = (actual_w_mm - expected_w_mm).abs() <= (expected_w_mm * 0.18).max(3.0);
+        let h_ok = (actual_h_mm - expected_h_mm).abs() <= (expected_h_mm * 0.18).max(3.0);
+        w_ok && h_ok
+    }
+
+    unsafe fn query_printer_port_name(
+        h_printer: PRINTER_HANDLE,
+    ) -> String {
+        let mut needed: u32 = 0;
+        let _ = GetPrinterW(h_printer, 2, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 || needed > 1024 * 1024 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetPrinterW(h_printer, 2, buf.as_mut_ptr(), needed, &mut needed) == 0 {
+            return String::new();
+        }
+        let info = &*(buf.as_ptr() as *const PRINTER_INFO_2W);
+        if info.pPortName.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 256 && *info.pPortName.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(info.pPortName, len))
+            .trim()
+            .to_string()
+    }
+
     unsafe fn build_devnames_for_printer(printer_name: &str) -> *mut c_void {
         let trimmed = printer_name.trim();
         if trimmed.is_empty() {
             return std::ptr::null_mut();
         }
+
+        // Query the real spooler port name (e.g. "USB001", "WSD-...") via GetPrinterW level 2
+        // so PrintDlgW reliably matches and pre-selects the requested printer instead of falling
+        // back to the Windows default / first listed printer.
+        let mut wide_name: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut port_name = String::new();
+        let mut h_printer = PRINTER_HANDLE {
+            Value: std::ptr::null_mut(),
+        };
+        if OpenPrinterW(wide_name.as_mut_ptr(), &mut h_printer, std::ptr::null()) != 0
+            && !h_printer.Value.is_null()
+        {
+            port_name = query_printer_port_name(h_printer);
+            ClosePrinter(h_printer);
+        }
+
+        let (dn, strings_utf16) = build_devnames_layout("winspool", trimmed, &port_name);
         let header_units = std::mem::size_of::<DEVNAMES>() / std::mem::size_of::<u16>();
-        let device_utf16: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
-        // Layout: [DEVNAMES][driver='\0'][device=...'\0'][output='\0']
-        let driver_offset = header_units as u16;
-        let device_offset = driver_offset + 1;
-        let output_offset = device_offset + device_utf16.len() as u16;
-        let total_units = output_offset as usize + 1;
+        let total_units = header_units + strings_utf16.len();
         let total_bytes = total_units * std::mem::size_of::<u16>();
 
         let hmem = GlobalAlloc(GHND, total_bytes);
@@ -554,17 +964,19 @@ pub fn print_label_native_dialog(
             GlobalFree(hmem);
             return std::ptr::null_mut();
         }
-        let dn = DEVNAMES {
-            wDriverOffset: driver_offset,
-            wDeviceOffset: device_offset,
-            wOutputOffset: output_offset,
-            wDefault: 0,
-        };
-        std::ptr::write(ptr as *mut DEVNAMES, dn);
+        std::ptr::write(
+            ptr as *mut DEVNAMES,
+            DEVNAMES {
+                wDriverOffset: dn.w_driver_offset,
+                wDeviceOffset: dn.w_device_offset,
+                wOutputOffset: dn.w_output_offset,
+                wDefault: dn.w_default,
+            },
+        );
         std::ptr::copy_nonoverlapping(
-            device_utf16.as_ptr(),
-            ptr.add(device_offset as usize),
-            device_utf16.len(),
+            strings_utf16.as_ptr(),
+            ptr.add(header_units),
+            strings_utf16.len(),
         );
         GlobalUnlock(hmem);
         hmem
@@ -1073,8 +1485,8 @@ pub fn print_label_native_dialog(
             eDy: 0.0,
         };
 
-        // When rotate_90 is enabled (for vertical 18mm P-Touch Cube tape), rotate coordinate space
-        // 90° clockwise so the exact horizontal 35×18mm layout renders crisply lengthwise.
+        // When rotate_90 is enabled (for vertical P-Touch Cube tape), rotate coordinate space
+        // 90° clockwise so the horizontal (length × tape) layout renders crisply lengthwise.
         let (logical_w, logical_h, eff_dpi_x, eff_dpi_y) = if jig.rotate_90 {
             prev_mode = SetGraphicsMode(hdc, GM_ADVANCED);
             let xform = XFORM {
@@ -1228,10 +1640,275 @@ pub fn print_label_native_dialog(
         }
     }
 
+    unsafe fn render_position_label_gdi(
+        hdc: HDC,
+        target: LabelPrintRect,
+        dpi_x: i32,
+        dpi_y: i32,
+        pos_lbl: &PositionLabelState,
+        jig: &JigLabelState,
+    ) {
+        let mut prev_mode = GM_COMPATIBLE;
+        let mut identity = XFORM {
+            eM11: 1.0,
+            eM12: 0.0,
+            eM21: 0.0,
+            eM22: 1.0,
+            eDx: 0.0,
+            eDy: 0.0,
+        };
+
+        let (logical_w, logical_h, eff_dpi_x, eff_dpi_y) = if jig.rotate_90 {
+            prev_mode = SetGraphicsMode(hdc, GM_ADVANCED);
+            let xform = XFORM {
+                eM11: 0.0,
+                eM12: 1.0,
+                eM21: -1.0,
+                eM22: 0.0,
+                eDx: (target.left + target.width) as f32,
+                eDy: target.top as f32,
+            };
+            SetWorldTransform(hdc, &xform);
+            (target.height, target.width, dpi_y, dpi_x)
+        } else {
+            (target.width, target.height, dpi_x, dpi_y)
+        };
+
+        let origin_x = if jig.rotate_90 { 0 } else { target.left };
+        let origin_y = if jig.rotate_90 { 0 } else { target.top };
+
+        let pad_x = mm_to_px(1.4, eff_dpi_x).max(2);
+        let pad_top = mm_to_px(0.9, eff_dpi_y).max(2);
+        let pad_bot = mm_to_px(1.0, eff_dpi_y).max(2);
+
+        let left = origin_x + pad_x;
+        let right = (origin_x + logical_w - pad_x).max(left + 10);
+        let top = origin_y + pad_top;
+        let bottom = (origin_y + logical_h - pad_bot).max(top + 10);
+        let inner_w = right - left;
+        let inner_h = bottom - top;
+
+        let name_h = (inner_h * 30) / 100;
+        let name_bottom = top + name_h;
+        let bottom_top = name_bottom + mm_to_px(0.5, eff_dpi_y).max(1);
+        let bottom_h = (bottom - bottom_top).max(10);
+
+        let face = jig.font_family.win32_face_name();
+        let weight = jig.weight.win32_weight();
+        let scale = jig.size_scale.clamp(0.80, 1.30);
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, 0x0000_0000);
+
+        // 1. Top row: Tool Name (or coordinate description if bin-only)
+        let top_text = if !pos_lbl.name.trim().is_empty() {
+            pos_lbl.name.trim().to_string()
+        } else {
+            pos_lbl.describe_position()
+        };
+        if !top_text.is_empty() {
+            let mut name_pt = (8.5 * scale).clamp(5.0, 12.0);
+            let mut name_font = make_font(face, name_pt, eff_dpi_y, weight, false, false, true);
+            let mut old = SelectObject(hdc, name_font);
+            while name_pt > 4.5 {
+                let w = measure_single_line_width(hdc, &top_text, false, eff_dpi_x);
+                if w <= inner_w {
+                    break;
+                }
+                SelectObject(hdc, old);
+                DeleteObject(name_font);
+                name_pt -= 0.4;
+                name_font = make_font(face, name_pt, eff_dpi_y, weight, false, false, true);
+                old = SelectObject(hdc, name_font);
+            }
+            let mut nr = RECT {
+                left,
+                top,
+                right,
+                bottom: name_bottom,
+            };
+            draw_text_in_rect(
+                hdc,
+                &top_text,
+                &mut nr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                false,
+                eff_dpi_x,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(name_font);
+        }
+
+        // 2. Bottom-left: crisp vector QR code
+        let qr_data = pos_lbl.qr_payload();
+        let mut right_left = left;
+        if jig.show_qr && !qr_data.is_empty() {
+            if let Ok(qr) = crate::qr::encode_qr(&qr_data) {
+                let qr_box = bottom_h.min((inner_w * 38) / 100).max(21);
+                let module_px = (qr_box / qr.size as i32).max(1);
+                let qr_draw_sz = module_px * qr.size as i32;
+                let qr_x = left;
+                let qr_y = bottom_top + ((bottom_h - qr_draw_sz).max(0)) / 2;
+
+                let black_brush = CreateSolidBrush(0x0000_0000);
+                for my in 0..qr.size {
+                    for mx in 0..qr.size {
+                        if qr.get(mx, my) {
+                            let r = RECT {
+                                left: qr_x + (mx as i32) * module_px,
+                                top: qr_y + (my as i32) * module_px,
+                                right: qr_x + ((mx + 1) as i32) * module_px,
+                                bottom: qr_y + ((my + 1) as i32) * module_px,
+                            };
+                            FillRect(hdc, &r, black_brush);
+                        }
+                    }
+                }
+                DeleteObject(black_brush);
+                right_left = qr_x + qr_draw_sz + mm_to_px(1.2, eff_dpi_x).max(3);
+            }
+        }
+
+        // 3. Bottom-right: stacked bold Tool Reference + complete Position Coordinate
+        let code_text = pos_lbl.code.trim();
+        let pos_text = pos_lbl.formatted_position();
+        let avail_w = (right - right_left).max(10);
+        let align = if jig.show_qr { DT_LEFT } else { DT_CENTER };
+
+        if !code_text.is_empty() {
+            let mid_y = bottom_top + (bottom_h * 52) / 100;
+
+            let mut code_pt = (11.5 * scale).clamp(6.0, 16.0);
+            let mut code_font =
+                make_font(face, code_pt, eff_dpi_y, weight.max(700), false, false, true);
+            let mut old = SelectObject(hdc, code_font);
+            while code_pt > 5.0 {
+                if measure_single_line_width(hdc, code_text, false, eff_dpi_x) <= avail_w {
+                    break;
+                }
+                SelectObject(hdc, old);
+                DeleteObject(code_font);
+                code_pt -= 0.4;
+                code_font =
+                    make_font(face, code_pt, eff_dpi_y, weight.max(700), false, false, true);
+                old = SelectObject(hdc, code_font);
+            }
+            let mut cr = RECT {
+                left: right_left,
+                top: bottom_top,
+                right,
+                bottom: mid_y,
+            };
+            draw_text_in_rect(
+                hdc,
+                code_text,
+                &mut cr,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                false,
+                eff_dpi_x,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(code_font);
+
+            if !pos_text.is_empty() {
+                let mut pos_pt = (7.8 * scale).clamp(4.5, 11.5);
+                let mut pos_font =
+                    make_font(face, pos_pt, eff_dpi_y, weight.max(700), false, false, true);
+                let mut old = SelectObject(hdc, pos_font);
+                while pos_pt > 4.2 {
+                    if measure_single_line_width(hdc, &pos_text, false, eff_dpi_x) <= avail_w {
+                        break;
+                    }
+                    SelectObject(hdc, old);
+                    DeleteObject(pos_font);
+                    pos_pt -= 0.3;
+                    pos_font =
+                        make_font(face, pos_pt, eff_dpi_y, weight.max(700), false, false, true);
+                    old = SelectObject(hdc, pos_font);
+                }
+                let mut pr = RECT {
+                    left: right_left,
+                    top: mid_y,
+                    right,
+                    bottom,
+                };
+                draw_text_in_rect(
+                    hdc,
+                    &pos_text,
+                    &mut pr,
+                    align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    false,
+                    eff_dpi_x,
+                );
+                SelectObject(hdc, old);
+                DeleteObject(pos_font);
+            }
+        } else if !pos_text.is_empty() {
+            let mut pos_pt = (10.5 * scale).clamp(5.5, 15.0);
+            let mut pos_font =
+                make_font(face, pos_pt, eff_dpi_y, weight.max(700), false, false, true);
+            let mut old = SelectObject(hdc, pos_font);
+            while pos_pt > 4.5 {
+                if measure_single_line_width(hdc, &pos_text, false, eff_dpi_x) <= avail_w {
+                    break;
+                }
+                SelectObject(hdc, old);
+                DeleteObject(pos_font);
+                pos_pt -= 0.4;
+                pos_font =
+                    make_font(face, pos_pt, eff_dpi_y, weight.max(700), false, false, true);
+                old = SelectObject(hdc, pos_font);
+            }
+            let mut pr = RECT {
+                left: right_left,
+                top: bottom_top,
+                right,
+                bottom,
+            };
+            draw_text_in_rect(
+                hdc,
+                &pos_text,
+                &mut pr,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                false,
+                eff_dpi_x,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(pos_font);
+        }
+
+        if jig.rotate_90 {
+            identity.eM11 = 1.0;
+            SetWorldTransform(hdc, &identity);
+            SetGraphicsMode(hdc, prev_mode);
+        }
+    }
+
     unsafe {
+        let owner_hwnd = GetForegroundWindow();
+        let paper_spec = compute_devmode_paper_spec(tab, jig);
+        let (target_w_mm, target_h_mm, doc_title_owned) = match tab {
+            LabelTab::JigLabel | LabelTab::PositionLabel => {
+                let tape_mm = jig.clamped_tape_mm();
+                let len_mm = jig.clamped_length_mm();
+                let dims = jig.format_dims();
+                let name = if tab == LabelTab::PositionLabel {
+                    format!("Position Label ({})\0", dims)
+                } else {
+                    format!("Jig Label ({})\0", dims)
+                };
+                if jig.rotate_90 {
+                    (tape_mm, len_mm, name)
+                } else {
+                    (len_mm, tape_mm, name)
+                }
+            }
+            _ => (80.0, 30.0, "Workshop Label (80x30mm)\0".to_string()),
+        };
+
         let mut pd = PRINTDLGW::default();
         pd.lStructSize = std::mem::size_of::<PRINTDLGW>() as u32;
-        pd.hwndOwner = GetForegroundWindow();
+        pd.hwndOwner = owner_hwnd;
         pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE;
         pd.nCopies = 1;
         pd.nMinPage = 1;
@@ -1240,6 +1917,7 @@ pub fn print_label_native_dialog(
         pd.nToPage = 1;
         if let Some(pref) = preferred_printer {
             pd.hDevNames = build_devnames_for_printer(pref);
+            pd.hDevMode = build_devmode_for_printer(owner_hwnd, pref, paper_spec);
         }
 
         let ok = PrintDlgW(&mut pd);
@@ -1264,24 +1942,57 @@ pub fn print_label_native_dialog(
         let selected_printer = read_devnames_device_name(guard.dev_names);
 
         let hdc = guard.hdc;
-        let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72);
-        let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72);
-        let page_w = GetDeviceCaps(hdc, HORZRES as i32).max(1);
-        let page_h = GetDeviceCaps(hdc, VERTRES as i32).max(1);
-        let (target_w_mm, target_h_mm, doc_title) = match tab {
-            LabelTab::JigLabel => {
-                if jig.rotate_90 {
-                    (18.0, 35.0, "Jig Label (35x18mm)\0")
-                } else {
-                    (35.0, 18.0, "Jig Label (35x18mm)\0")
+        let mut dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72);
+        let mut dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72);
+        let mut page_w = GetDeviceCaps(hdc, HORZRES as i32).max(1);
+        let mut page_h = GetDeviceCaps(hdc, VERTRES as i32).max(1);
+
+        // If the driver page still does not match our target label size (e.g. user changed
+        // printers in the dialog or driver defaulted to 100mm), re-apply DEVMODEW + ResetDCW.
+        if !page_matches_expected_mm(page_w, page_h, dpi_x, dpi_y, target_w_mm, target_h_mm) {
+            if let Some(ref pname) = selected_printer {
+                let updated_dm = build_devmode_for_printer(owner_hwnd, pname, paper_spec);
+                if !updated_dm.is_null() {
+                    let dm_ptr = GlobalLock(updated_dm) as *const DEVMODEW;
+                    if !dm_ptr.is_null() {
+                        let _ = ResetDCW(hdc, dm_ptr);
+                        GlobalUnlock(updated_dm);
+                        dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72);
+                        dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72);
+                        page_w = GetDeviceCaps(hdc, HORZRES as i32).max(1);
+                        page_h = GetDeviceCaps(hdc, VERTRES as i32).max(1);
+                    }
+                    GlobalFree(updated_dm);
                 }
             }
-            _ => (80.0, 30.0, "Workshop Label (80x30mm)\0"),
+        }
+
+        // Report a helpful warning when a P-Touch / label job still receives an unexpected length
+        // (e.g., driver locked to 100mm default). Skip warning on standard full sheets (A4/Letter/PDF).
+        let driver_size_warning = if tab.is_ptouch()
+            && !page_matches_expected_mm(page_w, page_h, dpi_x, dpi_y, target_w_mm, target_h_mm)
+        {
+            let actual_w = px_to_mm(page_w, dpi_x);
+            let actual_h = px_to_mm(page_h, dpi_y);
+            let is_large_sheet = actual_w >= 180.0 || actual_h >= 180.0;
+            if is_large_sheet {
+                None
+            } else {
+                Some(format!(
+                    "Printer driver reported {}×{}mm instead of {} — check tape length in Printer Preferences.",
+                    format_mm_value(actual_w),
+                    format_mm_value(actual_h),
+                    jig.format_dims()
+                ))
+            }
+        } else {
+            None
         };
+
         let target =
             compute_target_label_rect_mm(page_w, page_h, dpi_x, dpi_y, target_w_mm, target_h_mm);
 
-        let doc_name: Vec<u16> = doc_title.encode_utf16().collect();
+        let doc_name: Vec<u16> = doc_title_owned.encode_utf16().collect();
         let di = DOCINFOW {
             cbSize: std::mem::size_of::<DOCINFOW>() as i32,
             lpszDocName: doc_name.as_ptr(),
@@ -1305,6 +2016,9 @@ pub fn print_label_native_dialog(
                     render_return_label_gdi(hdc, target, dpi_x, dpi_y, ret, ret_font)
                 }
                 LabelTab::JigLabel => render_jig_label_gdi(hdc, target, dpi_x, dpi_y, jig),
+                LabelTab::PositionLabel => {
+                    render_position_label_gdi(hdc, target, dpi_x, dpi_y, pos_lbl, jig)
+                }
                 LabelTab::TextOnly => render_text_only_gdi(hdc, target, dpi_x, dpi_y, txt),
             }
             if EndPage(hdc) <= 0 {
@@ -1317,6 +2031,7 @@ pub fn print_label_native_dialog(
         Ok(PrintOutcome::SentToPrinter {
             copies,
             printer_name: selected_printer,
+            driver_size_warning,
         })
     }
 }
@@ -1327,6 +2042,7 @@ pub fn print_label_native_dialog(
     _ret: &ReturnLabelState,
     _ret_font: &ReturnLabelFontSettings,
     _jig: &JigLabelState,
+    _pos_lbl: &PositionLabelState,
     _txt: &TextOnlyLabelState,
     _preferred_printer: Option<&str>,
 ) -> Result<PrintOutcome> {
@@ -1383,7 +2099,7 @@ pub fn generate_print_html(
 </div>"#
             )
         }
-        LabelTab::JigLabel => {
+        LabelTab::JigLabel | LabelTab::PositionLabel => {
             let code = html_escape(jig_code_placeholder());
             format!(r#"<div class="label-sheet jig-sheet">{}</div>"#, code)
         }
@@ -1462,13 +2178,111 @@ mod tests {
 
     #[test]
     fn test_jig_label_settings_defaults() {
-        let jig = JigLabelState::default();
+        let mut jig = JigLabelState::default();
         assert_eq!(jig.code, "JC4081");
         assert_eq!(jig.name, "Spirale / Coil Pipe");
+        assert!((jig.tape_height_mm - 18.0).abs() < 0.001);
+        assert!((jig.label_length_mm - 35.0).abs() < 0.001);
+        assert_eq!(jig.format_dims(), "18×35mm");
+        assert!(jig.is_default_dims());
         assert_eq!(jig.font_family, LabelFontFamily::Arial);
         assert_eq!(jig.weight, LabelFontWeight::Bold);
         assert!(!jig.rotate_90);
         assert!(jig.show_qr);
+
+        jig.tape_height_mm = 12.0;
+        jig.label_length_mm = 42.5;
+        assert_eq!(jig.format_dims(), "12×42.5mm");
+        assert!(!jig.is_default_dims());
+
+        // Extreme values are clamped safely
+        jig.tape_height_mm = 1.0;
+        jig.label_length_mm = 500.0;
+        assert!((jig.clamped_tape_mm() - MIN_PTOUCH_TAPE_MM).abs() < 0.001);
+        assert!((jig.clamped_length_mm() - MAX_PTOUCH_LENGTH_MM).abs() < 0.001);
+
+        jig.reset_dimensions();
+        assert_eq!(jig.format_dims(), "18×35mm");
+        assert!(jig.is_default_dims());
+    }
+
+    #[test]
+    fn test_compute_target_label_rect_custom_ptouch_dims() {
+        let a4 = compute_target_label_rect_mm(4960, 7015, 600, 600, 45.0, 24.0);
+        assert_eq!(a4.width, mm_to_px(45.0, 600));
+        assert_eq!(a4.height, mm_to_px(24.0, 600));
+    }
+
+    #[test]
+    fn test_build_devnames_layout_offsets_and_strings() {
+        let (offs, payload) = build_devnames_layout("winspool", "Brother PT-P710BT", "USB001");
+        assert_eq!(offs.w_driver_offset, 4);
+        assert_eq!(offs.w_default, 0);
+
+        let read_cstr = |u16_offset: u16| -> String {
+            let start = (u16_offset as usize) - 4;
+            let end = payload[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap()
+                + start;
+            String::from_utf16_lossy(&payload[start..end])
+        };
+        assert_eq!(read_cstr(offs.w_driver_offset), "winspool");
+        assert_eq!(read_cstr(offs.w_device_offset), "Brother PT-P710BT");
+        assert_eq!(read_cstr(offs.w_output_offset), "USB001");
+    }
+
+    #[test]
+    fn test_mm_to_tenths_mm_and_devmode_paper_spec() {
+        assert_eq!(mm_to_tenths_mm(18.0), 180);
+        assert_eq!(mm_to_tenths_mm(35.0), 350);
+        assert_eq!(mm_to_tenths_mm(12.5), 125);
+        assert_eq!(mm_to_tenths_mm(80.0), 800);
+        assert_eq!(mm_to_tenths_mm(30.0), 300);
+        assert_eq!(mm_to_tenths_mm(0.0), 10);
+
+        let mut jig = JigLabelState::default();
+        let spec_h = compute_devmode_paper_spec(LabelTab::JigLabel, &jig);
+        assert_eq!(spec_h.width_tenths_mm, 180);
+        assert_eq!(spec_h.length_tenths_mm, 350);
+        assert!(spec_h.landscape);
+
+        jig.rotate_90 = true;
+        jig.tape_height_mm = 24.0;
+        jig.label_length_mm = 50.0;
+        let spec_v = compute_devmode_paper_spec(LabelTab::PositionLabel, &jig);
+        assert_eq!(spec_v.width_tenths_mm, 240);
+        assert_eq!(spec_v.length_tenths_mm, 500);
+        assert!(!spec_v.landscape);
+
+        let spec_ret = compute_devmode_paper_spec(LabelTab::ReturnLabel, &jig);
+        assert_eq!(spec_ret.width_tenths_mm, 300);
+        assert_eq!(spec_ret.length_tenths_mm, 800);
+        assert!(spec_ret.landscape);
+    }
+
+    #[test]
+    fn test_position_label_formatting_and_qr_payload() {
+        let mut p = PositionLabelState::default();
+        assert_eq!(p.formatted_position(), "SCA050-01-02-05");
+        assert_eq!(p.qr_payload(), "JC4081");
+
+        p.qr_mode = PositionQrMode::PositionCode;
+        assert_eq!(p.qr_payload(), "SCA050-01-02-05");
+
+        p.qr_mode = PositionQrMode::ReferenceAndPosition;
+        assert_eq!(p.qr_payload(), "JC4081|SCA050-01-02-05");
+
+        p.tier = PositionTier::Workbench;
+        p.location = "WSB001".into();
+        p.drawer = 2;
+        assert_eq!(p.formatted_position(), "WSB001-02");
+        assert_eq!(p.qr_payload(), "JC4081|WSB001-02");
+
+        p.code.clear();
+        p.qr_mode = PositionQrMode::ToolReference;
+        assert_eq!(p.qr_payload(), "WSB001-02");
     }
 
     #[test]
